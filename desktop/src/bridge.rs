@@ -770,7 +770,7 @@ pub struct IncomingMessage {
     pub poll_options: Vec<String>,
     #[serde(default)]
     pub poll_selectable: u32,
-    /// Poll message secret (needed for vote encryption)
+    /// messageContextInfo.messageSecret: poll vote encryption, and decrypting edits
     #[serde(default)]
     pub poll_secret: Vec<u8>,
     /// Poll votes: voter_name → vec of selected option names

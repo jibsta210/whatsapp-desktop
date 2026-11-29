@@ -3350,6 +3350,68 @@ async fn handle_wa_event(
                 log::info!("Queued LID resolution for self-message phantom chat: {chat_id}");
             }
 
+            // Newer clients encrypt edits with the original message's secret.
+            // Decrypt and rewrap into the legacy shape the edit path handles;
+            // unhandled, they matched no branch and vanished without a trace.
+            let decrypted_edit = whatsapp_rust::features::message_edit::extract_envelope(&msg)
+                .and_then(|env| {
+                    use whatsapp_rust::features::message_edit as me;
+                    let target = env.target_id()?.to_string();
+                    log::info!("Encrypted edit received for {target} in {chat_id}");
+                    let (secret, own_phone, own_lid) = {
+                        let mut s = state.lock().unwrap();
+                        if !s.history.contains_key(&chat_id) {
+                            let disk = load_messages(&chat_id);
+                            if !disk.is_empty() {
+                                s.history.insert(chat_id.clone(), disk);
+                            }
+                        }
+                        let secret = s
+                            .history
+                            .get(&chat_id)
+                            .and_then(|msgs| msgs.iter().find(|m| m.id == target))
+                            .map(|m| m.poll_secret.clone())
+                            .unwrap_or_default();
+                        (secret, s.own_phone.clone(), s.own_lid.clone())
+                    };
+                    if secret.is_empty() {
+                        log::warn!(
+                            "Encrypted edit for {target} in {chat_id}: original message or its secret not stored"
+                        );
+                        return None;
+                    }
+                    let in_lid = env
+                        .target_message_key
+                        .remote_jid
+                        .as_deref()
+                        .is_some_and(|j| j.ends_with("@lid"));
+                    let me_jid: Jid = if in_lid { own_lid } else { own_phone }.parse().ok()?;
+                    let orig = env.original_sender_jid(&me_jid).ok()?;
+                    let orig_alt: Option<Jid> =
+                        lid_to_canonical_phone_jid(&orig.to_non_ad().to_string())
+                            .and_then(|j| j.parse().ok());
+                    match me::decrypt_with_fallback(
+                        env.enc_payload,
+                        env.enc_iv,
+                        &secret,
+                        &target,
+                        &orig,
+                        &info.source.sender,
+                        orig_alt.as_ref(),
+                        info.source.sender_alt.as_ref(),
+                    ) {
+                        Ok(inner) => me::rewrap_as_legacy_edit(inner),
+                        Err(e) => {
+                            log::warn!("Encrypted edit for {target} in {chat_id} did not decrypt: {e:#}");
+                            None
+                        }
+                    }
+                });
+            let msg = match decrypted_edit {
+                Some(m) => std::sync::Arc::new(m),
+                None => msg,
+            };
+
             // Handle message revoke (delete for everyone) — edit_attribute tells us
             use whatsapp_rust::types::message::EditAttribute;
             let is_revoke = matches!(
@@ -11155,6 +11217,21 @@ fn map_message(msg: wa::Message, info: MessageInfo) -> Option<IncomingMessage> {
         (Some(q), opts, sel, secret)
     } else {
         (None, vec![], 0, vec![])
+    };
+    // Every message's secret is kept, not only polls': newer clients encrypt
+    // edits with the original message's secret.
+    let poll_secret = if poll_secret.is_empty() {
+        msg.message_context_info
+            .as_ref()
+            .and_then(|mci| mci.message_secret.clone())
+            .or_else(|| {
+                base.message_context_info
+                    .as_ref()
+                    .and_then(|mci| mci.message_secret.clone())
+            })
+            .unwrap_or_default()
+    } else {
+        poll_secret
     };
 
     // Skip protocol messages with no displayable content
