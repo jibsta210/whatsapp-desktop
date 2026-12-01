@@ -2449,7 +2449,8 @@ impl ChatViewPanel {
                     return false;
                 }
 
-                if paths.len() == 1 {
+                // A list takes one attachment, via its compose dialog.
+                if paths.len() == 1 || inner_c.send_group_ids.borrow().is_some() {
                     set_pending_attachment(&inner_c, &paths[0]);
                 } else {
                     // Multiple files: send each one immediately. The runtime
@@ -2947,7 +2948,7 @@ impl ChatViewPanel {
                 .strip_prefix("sendgroup::")
                 .unwrap_or(&chat_id)
                 .to_string();
-            Self::compose_send_group(inner, &group_name, group_ids, &text, "initial");
+            Self::compose_send_group(inner, &group_name, group_ids, &text, "initial", None);
         } else {
             inner.bridge.send_command(WaCommand::SendText {
                 chat_id: ChatViewPanel::resolve_send_target(&chat_id),
@@ -3015,6 +3016,29 @@ impl ChatViewPanel {
         // ── Image / GIF / Edit ──
 
         let pending_image = inner.pending_image_path.borrow_mut().take();
+        // A list is not a chat: its attachment goes through the list compose
+        // dialog. Sent as SendImage it failed on the "sendgroup::" id.
+        if let Some(image_path) = &pending_image
+            && let Some(group_ids) = inner.send_group_ids.borrow().clone()
+        {
+            inner.image_preview_bar.set_visible(false);
+            inner.pending_attachments.borrow_mut().remove(&chat_id);
+            let buf = inner.input_view.buffer();
+            let caption = buf
+                .text(&buf.start_iter(), &buf.end_iter(), false)
+                .to_string();
+            buf.set_text("");
+            let group_name = chat_id.strip_prefix("sendgroup::").unwrap_or(&chat_id);
+            Self::compose_send_group(
+                inner,
+                group_name,
+                group_ids,
+                &caption,
+                "initial",
+                Some(image_path.clone()),
+            );
+            return;
+        }
         if let Some(image_path) = pending_image {
             // Sending ends the typing session — flush SetTyping{false} to the
             // routed target so the recipient doesn't linger on "typing…".
@@ -3275,6 +3299,7 @@ impl ChatViewPanel {
                     group_ids.clone(),
                     &send_text,
                     "initial",
+                    None,
                 );
             } else if let Some((quoted_msg_id, quoted_sender)) = reply_info {
                 let routed = ChatViewPanel::resolve_send_target(&chat_id);
@@ -3959,6 +3984,7 @@ impl ChatViewPanel {
         chat_ids: Vec<String>,
         text: &str,
         kind: &'static str,
+        media: Option<String>,
     ) {
         let cfg = load_list_config(group_name);
         // Over the batch limit, this send covers the first part of the list;
@@ -3994,6 +4020,7 @@ impl ChatViewPanel {
             n,
             cfg.ai_variations,
             cfg.variation_count as usize,
+            media,
             move |text, variants, media| {
                 save_send_group_entry(&group, &text, kind, variants.clone(), media.clone());
                 inner_c.bridge.send_command(WaCommand::MultiSend {
@@ -4199,6 +4226,7 @@ impl ChatViewPanel {
                         batch.len(),
                         true,
                         cfg.variation_count as usize,
+                        initial.media_path.clone(),
                         move |text, variants, media| {
                             // Recorded on the original entry so Progress still
                             // counts these people as sent.
@@ -4296,7 +4324,7 @@ impl ChatViewPanel {
                 confirm.present(Some(&root));
             },
             move |no_reply| {
-                Self::compose_send_group(&inner_f, &group, no_reply, "", "follow_up");
+                Self::compose_send_group(&inner_f, &group, no_reply, "", "follow_up", None);
             },
             move |pending| {
                 // The latest follow-up, same wordings, to the next batch of

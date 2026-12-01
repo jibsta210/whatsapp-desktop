@@ -99,6 +99,7 @@ pub fn show_compose_dialog(
     recipients: usize,
     reword_default: bool,
     variation_count: usize,
+    prefill_media: Option<String>,
     on_send: impl Fn(String, Vec<String>, Option<String>) + 'static,
 ) {
     let dialog = adw::Dialog::new();
@@ -179,6 +180,9 @@ pub fn show_compose_dialog(
     {
         let show = show_attachment.clone();
         remove_btn.connect_clicked(move |_| show(None));
+    }
+    if prefill_media.is_some() {
+        show_attachment(prefill_media);
     }
     {
         let show = show_attachment.clone();
