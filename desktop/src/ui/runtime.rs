@@ -5764,9 +5764,15 @@ async fn handle_command(
                 .map(|s| s.to_string());
             let (og_title, og_desc, og_thumb) = if let Some(ref url) = link_url {
                 let u = url.clone();
-                tokio::task::spawn_blocking(move || fetch_link_preview_blocking(u))
-                    .await
-                    .unwrap_or((None, None, None))
+                // The preview is decoration; never hold the message for it.
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    tokio::task::spawn_blocking(move || fetch_link_preview_blocking(u)),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or((None, None, None))
             } else {
                 (None, None, None)
             };
@@ -10711,8 +10717,10 @@ async fn fetch_profile_pictures(
                             let dest = avatar_path.clone();
                             let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                                 use std::io::Read;
-                                let resp =
-                                    ureq::get(&url).call().map_err(|e| anyhow::anyhow!("{e}"))?;
+                                let resp = ureq::get(&url)
+                                    .timeout(std::time::Duration::from_secs(20))
+                                    .call()
+                                    .map_err(|e| anyhow::anyhow!("{e}"))?;
                                 let mut bytes = Vec::new();
                                 resp.into_reader().read_to_end(&mut bytes)?;
                                 std::fs::write(&dest, &bytes)?;
@@ -10781,7 +10789,10 @@ async fn fetch_profile_pictures(
                 let dest = avatar_path.clone();
                 let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                     use std::io::Read;
-                    let resp = ureq::get(&url).call().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let resp = ureq::get(&url)
+                        .timeout(std::time::Duration::from_secs(20))
+                        .call()
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
                     let mut bytes = Vec::new();
                     resp.into_reader().read_to_end(&mut bytes)?;
                     std::fs::write(&dest, bytes)?;
@@ -11456,9 +11467,16 @@ mod tenor_tests {
 /// backfill, which is why it lives outside either.
 pub fn fetch_link_preview_blocking(u: String) -> (Option<String>, Option<String>, Option<String>) {
     use std::io::Read;
+    // ureq has no read timeout by default: a site that holds the connection
+    // open (quickbooks.intuit.com does) hung the fetch, and with it the send.
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(4))
+        .timeout(std::time::Duration::from_secs(6))
+        .build();
     // Helper to fetch JSON from a URL
     let fetch_json = |url: &str| -> Option<serde_json::Value> {
-        ureq::get(url)
+        agent
+            .get(url)
             .call()
             .ok()
             .and_then(|r| r.into_string().ok())
@@ -11523,7 +11541,7 @@ pub fn fetch_link_preview_blocking(u: String) -> (Option<String>, Option<String>
     }
 
     // 3. Scrape with Facebook crawler UA (most sites serve OG to this)
-    let req = ureq::get(&u).set(
+    let req = agent.get(&u).set(
         "User-Agent",
         "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
     );
