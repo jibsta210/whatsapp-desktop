@@ -4290,7 +4290,7 @@ async fn handle_wa_event(
                 }
             };
             log::info!(
-                "MarkChatAsReadUpdate: {chat_id} read={is_read} full_sync={}",
+                "MarkChatAsReadUpdate: {chat_id} (as {raw_jid}) read={is_read} full_sync={}",
                 update.from_full_sync
             );
             // Ignore ALL full-sync mark-read/unread mutations. The app-state
@@ -6583,15 +6583,59 @@ async fn handle_command(
                 return Ok(());
             };
 
-            // Mechanism 2: App state sync (durable, works across device restarts)
-            if let Err(e) = client
-                .chat_actions()
-                .mark_chat_as_read(&jid, true, None)
-                .await
-            {
-                // warn, not debug: this is the phone-side read sync silently
-                // dying — at debug level it hid a multi-day regression.
-                log::warn!("mark_chat_as_read (app state) failed: {e:#}");
+            // Mechanism 2: App state sync (durable, works across device restarts).
+            // The phone left chats unread when the mutation had no message
+            // range (it can't tell which messages "read" covers) and when a 1:1
+            // chat it now keys by LID was marked under the phone JID. Send the
+            // range, and for 1:1 chats with a known LID mark that index too.
+            let (last, lid_alias) = {
+                let s = state.lock().unwrap();
+                let last = s
+                    .history
+                    .get(&chat_id)
+                    .and_then(|msgs| msgs.iter().max_by_key(|m| m.timestamp))
+                    .map(|m| (m.id.clone(), m.timestamp, m.is_from_me, m.sender_id.clone()));
+                (last, s.phone_to_lid.get(&chat_id).cloned())
+            };
+            let last = last.or_else(|| {
+                load_messages(&chat_id)
+                    .into_iter()
+                    .max_by_key(|m| m.timestamp)
+                    .map(|m| (m.id, m.timestamp, m.is_from_me, m.sender_id))
+            });
+            let mut targets = vec![jid.clone()];
+            if let Some(lid) = lid_alias.and_then(|l| l.parse::<Jid>().ok()) {
+                targets.push(lid);
+            }
+            for target in &targets {
+                let range = last.as_ref().map(|(id, ts, from_me, sender)| {
+                    let participant = (chat_id.ends_with("@g.us") && !from_me)
+                        .then(|| sender.parse::<Jid>().ok())
+                        .flatten();
+                    whatsapp_rust::message_range(
+                        *ts,
+                        None,
+                        vec![(
+                            whatsapp_rust::message_key(
+                                id.clone(),
+                                target,
+                                *from_me,
+                                participant.as_ref(),
+                            ),
+                            *ts,
+                        )],
+                    )
+                });
+                match client
+                    .chat_actions()
+                    .mark_chat_as_read(target, true, range)
+                    .await
+                {
+                    Ok(()) => log::info!("markChatAsRead sent for {target}"),
+                    // warn, not debug: this is the phone-side read sync silently
+                    // dying — at debug level it hid a multi-day regression.
+                    Err(e) => log::warn!("mark_chat_as_read (app state) {target} failed: {e:#}"),
+                }
             }
 
             // Mechanism 1: Read receipts to the sender(s). Ack EVERY unread
