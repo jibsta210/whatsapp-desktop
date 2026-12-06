@@ -120,6 +120,12 @@ fn main() {
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
     }
+    // Keep GIO off gvfs. Every local file delete (image loads delete temp
+    // files) made a synchronous D-Bus call to gvfsd-metadata on the UI thread;
+    // when that daemon wedged, each took 25s and the window froze. The app
+    // uses no gvfs mounts, so the local VFS loses nothing.
+    // SAFETY: no threads exist yet.
+    unsafe { std::env::set_var("GIO_USE_VFS", "local") };
 
     // Set the working directory to the XDG data dir so every relative
     // path in the app (whatsapp.db, wa_avatars/, wa_messages/, …)
