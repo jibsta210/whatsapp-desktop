@@ -3631,9 +3631,14 @@ impl ChatViewPanel {
             return;
         }
 
-        // A longer, higher-contrast ease is visible even on a high-refresh
-        // display, while remaining short enough that rapid navigation feels
-        // immediate. This is paint-only: no message rows are remeasured.
+        // Trigger GPU-composited slide-in + fade (paint-only, zero relayout)
+        inner.conversation_surface.remove_css_class("chat-switch-enter");
+        inner.conversation_surface.add_css_class("chat-switch-enter");
+        let surface_c = inner.conversation_surface.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+            surface_c.remove_css_class("chat-switch-enter");
+        });
+
         const DURATION_MS: u32 = 280;
         const START_OPACITY: f64 = 0.28;
 
@@ -3950,6 +3955,16 @@ impl ChatViewPanel {
     }
 
     pub fn open_chat(&self, chat_id: String, chat_name: &str) -> bool {
+        // Pre-warm Parakeet while a chat is open in a focused window.
+        if self
+            .inner
+            .root
+            .root()
+            .and_then(|r| r.downcast::<gtk4::Window>().ok())
+            .is_some_and(|w| w.is_active())
+        {
+            crate::ui::voice_dictation::preload();
+        }
         // A chat is now selected — enable the compose bar (disabled at startup so
         // typing/Send/attach don't silently no-op on the "Select a chat" pane).
         self.inner.input_bar.set_sensitive(true);

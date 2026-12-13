@@ -2642,13 +2642,6 @@ async fn run_inner(
     // Start AI autocorrect background thread (reads Gemini API key from env/file)
     crate::ui::autocorrect::start_ai_corrector();
 
-    // Pre-warm Parakeet TDT voice model quietly 3s after launch so even the
-    // first dictation transcribes in ~250–400ms instead of waiting ~7s.
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        crate::ui::voice_dictation::preload();
-    });
-
     let backend = Arc::new(SqliteStore::new("whatsapp.db").await?);
 
     // One-time migration: force re-sync of app-state 'regular' collections to

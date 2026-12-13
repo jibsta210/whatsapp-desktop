@@ -144,27 +144,32 @@ box.message-bubble-in .error {
     color: #ffaba5;
 }
 
-/* Typing indicator — bouncing dots */
+/* Typing indicator — springy bouncing dots */
 @keyframes typing-bounce {
-    0%, 60%, 100% { opacity: 0.2; }
-    30%           { opacity: 1.0; }
+    0%, 60%, 100% { opacity: 0.3; transform: translateY(0px); }
+    30%           { opacity: 1.0; transform: translateY(-4px); }
 }
 .typing-dot {
     color: #00a884;
     font-size: 0.7em;
-    animation: typing-bounce 1.4s infinite ease-in-out;
+    animation: typing-bounce 1.2s infinite cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 .typing-dot-1 { animation-delay: 0s; }
-.typing-dot-2 { animation-delay: 0.2s; }
-.typing-dot-3 { animation-delay: 0.4s; }
+.typing-dot-2 { animation-delay: 0.18s; }
+.typing-dot-3 { animation-delay: 0.36s; }
 
 /* Paseo-style voice dictation bar (in app theme accent colors) */
+@keyframes voice-bar-pop {
+    0%   { opacity: 0; transform: translateY(8px) scale(0.95); }
+    100% { opacity: 1; transform: translateY(0px) scale(1.0); }
+}
 box.voice-dictation-bar {
     background-color: @accent_bg_color;
     color: @accent_fg_color;
     border-radius: 9999px;
     padding: 5px 10px;
     min-height: 44px;
+    animation: voice-bar-pop 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 button.voice-bar-cancel {
     background-color: rgba(0, 0, 0, 0.22);
@@ -173,9 +178,14 @@ button.voice-bar-cancel {
     min-width: 36px;
     min-height: 36px;
     padding: 0;
+    transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 140ms ease;
 }
 button.voice-bar-cancel:hover {
     background-color: rgba(0, 0, 0, 0.34);
+    transform: scale(1.08);
+}
+button.voice-bar-cancel:active {
+    transform: scale(0.92);
 }
 button.voice-bar-edit {
     background-color: rgba(255, 255, 255, 0.24);
@@ -184,9 +194,14 @@ button.voice-bar-edit {
     min-width: 36px;
     min-height: 36px;
     padding: 0;
+    transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 140ms ease;
 }
 button.voice-bar-edit:hover {
     background-color: rgba(255, 255, 255, 0.36);
+    transform: scale(1.08);
+}
+button.voice-bar-edit:active {
+    transform: scale(0.92);
 }
 button.voice-bar-send {
     background-color: @accent_fg_color;
@@ -195,24 +210,29 @@ button.voice-bar-send {
     min-width: 36px;
     min-height: 36px;
     padding: 0;
+    transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1), opacity 140ms ease;
 }
 button.voice-bar-send:hover {
-    opacity: 0.90;
+    opacity: 0.92;
+    transform: scale(1.10);
+}
+button.voice-bar-send:active {
+    transform: scale(0.92);
 }
 @keyframes voice-wave-pulse {
-    0%, 100% { opacity: 0.45; }
-    50%      { opacity: 1.0; }
+    0%, 100% { opacity: 0.5; transform: scaleY(0.55); }
+    50%      { opacity: 1.0; transform: scaleY(1.35); }
 }
 .voice-wave-dot {
     min-width: 6px;
     min-height: 13px;
     border-radius: 9999px;
-    background-color: alpha(@accent_fg_color, 0.85);
-    animation: voice-wave-pulse 1.0s infinite ease-in-out;
+    background-color: alpha(@accent_fg_color, 0.9);
+    animation: voice-wave-pulse 0.85s infinite ease-in-out;
 }
 .voice-wave-dot-1 { animation-delay: 0s; }
-.voice-wave-dot-2 { animation-delay: 0.2s; }
-.voice-wave-dot-3 { animation-delay: 0.4s; }
+.voice-wave-dot-2 { animation-delay: 0.16s; }
+.voice-wave-dot-3 { animation-delay: 0.32s; }
 label.voice-timer-label {
     color: @accent_fg_color;
     font-weight: 700;
@@ -413,46 +433,82 @@ progressbar.sync-progress progress {
     border-radius: 2px;
 }
 
-/* New live bubbles fade in without animating margins. Margin animation
- * re-laid out the whole message list every frame and caused visible jank. */
+/* GPU-composited springy bubble slide-in animations (zero layout reflow) */
 @keyframes bubble-slide-in-right {
-    0%   { opacity: 0; }
-    100% { opacity: 1; }
+    0%   { opacity: 0; transform: translateX(26px) translateY(8px) scale(0.92); }
+    100% { opacity: 1; transform: translateX(0px) translateY(0px) scale(1.0); }
 }
 @keyframes bubble-slide-in-left {
-    0%   { opacity: 0; }
-    100% { opacity: 1; }
+    0%   { opacity: 0; transform: translateX(-26px) translateY(8px) scale(0.92); }
+    100% { opacity: 1; transform: translateX(0px) translateY(0px) scale(1.0); }
 }
 box.bubble-enter.bubble-row-out {
-    animation: bubble-slide-in-right 0.48s cubic-bezier(0.34, 1.56, 0.64, 1);
+    animation: bubble-slide-in-right 0.38s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 box.bubble-enter.bubble-row-in {
-    animation: bubble-slide-in-left 0.48s cubic-bezier(0.34, 1.56, 0.64, 1);
+    animation: bubble-slide-in-left 0.38s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
-/* System / centered bubbles (no left/right anchor) — fall back to a
- * gentle vertical fade-in. */
+/* System / centered bubbles — gentle bouncy pop up */
 @keyframes bubble-fade-in {
-    0%   { opacity: 0; }
-    100% { opacity: 1; }
+    0%   { opacity: 0; transform: translateY(10px) scale(0.94); }
+    100% { opacity: 1; transform: translateY(0px) scale(1.0); }
 }
 box.bubble-enter:not(.bubble-row-out):not(.bubble-row-in) {
-    animation: bubble-fade-in 0.36s cubic-bezier(0.16, 1, 0.3, 1);
+    animation: bubble-fade-in 0.32s cubic-bezier(0.34, 1.45, 0.64, 1);
 }
 
-/* ── Window / dialog open animation ────────────────────────────────── */
-/* GTK4 CSS only animates opacity reliably (no transform). Opacity
- * fade-in keeps it subtle and smooth. Applied via .modal-fade class
- * on dialogs/popovers we want animated. */
-@keyframes window-fade-in {
-    0%   { opacity: 0; }
-    25%  { opacity: 0.05; }
-    100% { opacity: 1; }
+/* ── Chat switch slide-in + fade (paint-only GPU transform) ────────── */
+@keyframes chat-switch-slide {
+    0%   { opacity: 0.18; transform: translateX(22px); }
+    100% { opacity: 1.0;  transform: translateX(0px); }
+}
+.chat-switch-enter {
+    animation: chat-switch-slide 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ── Tactile micro-interactions on buttons, rail, and rows ─────────── */
+button.input-action-btn,
+button.suggested-action.circular {
+    transition: transform 150ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 150ms ease, opacity 150ms ease;
+}
+button.input-action-btn:hover,
+button.suggested-action.circular:hover {
+    transform: scale(1.10);
+}
+button.input-action-btn:active,
+button.suggested-action.circular:active {
+    transform: scale(0.90);
+}
+box.icon-rail button {
+    transition: transform 150ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 150ms ease;
+}
+box.icon-rail button:hover {
+    transform: scale(1.08);
+}
+box.icon-rail button:active {
+    transform: scale(0.92);
+}
+list.navigation-sidebar row {
+    transition: background-color 140ms ease, transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+list.navigation-sidebar row:active {
+    transform: scale(0.985);
+}
+
+/* ── Window / dialog / popover bouncy pop-in ───────────────────────── */
+@keyframes window-pop-in {
+    0%   { opacity: 0; transform: translateY(10px) scale(0.95); }
+    100% { opacity: 1; transform: translateY(0px) scale(1.0); }
+}
+@keyframes popover-pop-in {
+    0%   { opacity: 0; transform: scale(0.90); }
+    100% { opacity: 1; transform: scale(1.0); }
 }
 window.modal-fade {
-    animation: window-fade-in 0.32s cubic-bezier(0.22, 0.61, 0.36, 1);
+    animation: window-pop-in 0.26s cubic-bezier(0.22, 1, 0.36, 1);
 }
 popover.fade-popover contents {
-    animation: window-fade-in 0.24s cubic-bezier(0.22, 0.61, 0.36, 1);
+    animation: popover-pop-in 0.22s cubic-bezier(0.34, 1.45, 0.64, 1);
 }
 ";
 

@@ -13,6 +13,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, mpsc};
 
 use sherpa_rs::transducer::{TransducerConfig, TransducerRecognizer};
@@ -21,6 +22,7 @@ const SAMPLE_RATE: u32 = 16_000;
 
 enum WorkerMsg {
     Preload,
+    Unload,
     Transcribe {
         child: Option<Child>,
         pcm_path: PathBuf,
@@ -29,6 +31,7 @@ enum WorkerMsg {
 }
 
 static WORKER_TX: OnceLock<mpsc::Sender<WorkerMsg>> = OnceLock::new();
+static WANT_LOADED: AtomicBool = AtomicBool::new(false);
 
 /// Locate the Parakeet TDT 0.6B v2 int8 model directory.
 pub fn find_model_dir() -> Option<PathBuf> {
@@ -65,11 +68,21 @@ fn worker_tx() -> &'static mpsc::Sender<WorkerMsg> {
     })
 }
 
-/// Pre-warm the Parakeet ONNX model in the background so the very first
-/// dictation transcribes in ~250–400ms instead of waiting ~7s for cold load.
+/// Pre-warm the Parakeet ONNX model in the background while WhatsApp is
+/// focused so dictation transcribes in ~250–400ms.
 pub fn preload() {
     if find_model_dir().is_some() {
+        WANT_LOADED.store(true, Ordering::Release);
         let _ = worker_tx().send(WorkerMsg::Preload);
+    }
+}
+
+/// Unload the Parakeet ONNX model when WhatsApp is unfocused to release
+/// ~1.5 GB of RAM back to the OS.
+pub fn unload() {
+    WANT_LOADED.store(false, Ordering::Release);
+    if let Some(tx) = WORKER_TX.get() {
+        let _ = tx.send(WorkerMsg::Unload);
     }
 }
 
@@ -115,11 +128,38 @@ fn worker_loop(rx: mpsc::Receiver<WorkerMsg>) {
     while let Ok(msg) = rx.recv() {
         match msg {
             WorkerMsg::Preload => {
+                if !WANT_LOADED.load(Ordering::Acquire) {
+                    continue;
+                }
                 if recognizer.is_none() {
                     match load_recognizer() {
-                        Ok(rec) => recognizer = Some(rec),
+                        Ok(rec) => {
+                            // If the window lost focus while loading, drop immediately.
+                            if WANT_LOADED.load(Ordering::Acquire) {
+                                recognizer = Some(rec);
+                            } else {
+                                drop(rec);
+                                #[cfg(target_os = "linux")]
+                                unsafe {
+                                    libc::malloc_trim(0);
+                                }
+                                log::info!("voice-dictation: dropped Parakeet right after load (window unfocused)");
+                            }
+                        }
                         Err(e) => log::warn!("voice-dictation preload failed: {e}"),
                     }
+                }
+            }
+            WorkerMsg::Unload => {
+                if WANT_LOADED.load(Ordering::Acquire) {
+                    continue;
+                }
+                if recognizer.take().is_some() {
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        libc::malloc_trim(0);
+                    }
+                    log::info!("voice-dictation: unloaded Parakeet (window unfocused)");
                 }
             }
             WorkerMsg::Transcribe {

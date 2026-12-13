@@ -268,6 +268,7 @@ impl MainWindow {
         // Profile panel on the right, hidden by default
         let profile_revealer = Revealer::new();
         profile_revealer.set_transition_type(RevealerTransitionType::SlideRight);
+        profile_revealer.set_transition_duration(280);
         profile_revealer.set_child(Some(profile_panel.widget()));
         profile_revealer.set_reveal_child(false);
         profile_revealer.set_hexpand(false);
@@ -299,6 +300,7 @@ impl MainWindow {
         // Sidebar stack: chat list vs new chat panel
         let sidebar_stack = Stack::new();
         sidebar_stack.set_transition_type(gtk4::StackTransitionType::SlideLeftRight);
+        sidebar_stack.set_transition_duration(280);
         sidebar_stack.add_named(chat_list.widget(), Some("chats"));
 
         // New chat panel — selecting a contact switches back to chat list
@@ -710,9 +712,31 @@ impl MainWindow {
         // (tray click, taskbar, alt-tab, show-window action).
         {
             let inner_active = inner.clone();
+            let voice_focus_seq = Rc::new(Cell::new(0u64));
             inner.window.connect_is_active_notify(move |win| {
+                let seq = voice_focus_seq.get().wrapping_add(1);
+                voice_focus_seq.set(seq);
                 if win.is_active() {
                     reassert_2fa_clipboard();
+                    if inner_active.chat_view.current_chat_id().is_some() {
+                        crate::ui::voice_dictation::preload();
+                    }
+                } else {
+                    // Brief 3s grace period so modal dialogs / pickers don't
+                    // thrash-unload Parakeet, then release ~1.5 GB RAM.
+                    let seq_ref = voice_focus_seq.clone();
+                    let win_weak = win.downgrade();
+                    glib::timeout_add_local_once(
+                        std::time::Duration::from_secs(3),
+                        move || {
+                            if seq_ref.get() != seq {
+                                return;
+                            }
+                            if win_weak.upgrade().is_none_or(|w| !w.is_active()) {
+                                crate::ui::voice_dictation::unload();
+                            }
+                        },
+                    );
                 }
                 if win.is_active()
                     && let Some(chat_id) = inner_active.chat_view.current_chat_id()
