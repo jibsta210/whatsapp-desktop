@@ -3132,7 +3132,51 @@ async fn handle_wa_event(
                     name: own_name,
                 })
                 .await;
+            // Collect the top 20 visible sidebar chats (pinned first, then
+            // newest) to preload into `state.history` in the background so
+            // switching to any visible chat is instant (0ms disk I/O).
+            let preload_ids: Vec<String> = {
+                let mut ordered: Vec<&ChatSummary> = initial_chats
+                    .iter()
+                    .filter(|c| !c.is_archived && !c.id.contains("@broadcast"))
+                    .collect();
+                ordered.sort_by(|a, b| {
+                    b.is_pinned
+                        .cmp(&a.is_pinned)
+                        .then_with(|| b.timestamp.cmp(&a.timestamp))
+                });
+                ordered.into_iter().take(20).map(|c| c.id.clone()).collect()
+            };
             let _ = tx.send(WaEvent::ChatsLoaded(initial_chats)).await;
+            {
+                let state_pre = state.clone();
+                tokio::spawn(async move {
+                    // Let initial window paint & active chat load finish first.
+                    tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
+                    let mut loaded = 0usize;
+                    for cid in preload_ids {
+                        let already = state_pre.lock().unwrap().history.contains_key(&cid);
+                        if already {
+                            continue;
+                        }
+                        let cid_bg = cid.clone();
+                        let msgs = tokio::task::spawn_blocking(move || load_messages(&cid_bg))
+                            .await
+                            .unwrap_or_default();
+                        if !msgs.is_empty() {
+                            let mut s = state_pre.lock().unwrap();
+                            if !s.history.contains_key(&cid) {
+                                s.history.insert(cid.clone(), msgs);
+                                s.touch_history(&cid);
+                                loaded += 1;
+                            }
+                        }
+                    }
+                    if loaded > 0 {
+                        log::info!("Preloaded {loaded} visible sidebar chats into memory");
+                    }
+                });
+            }
             // Do NOT unconditionally start the spinner here — let OfflineSyncPreview drive it.
             // On reconnect, OfflineSyncCompleted fires only once (compare_exchange guard),
             // so showing the spinner here would leave it stuck forever on second connect.

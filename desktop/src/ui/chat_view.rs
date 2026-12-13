@@ -5187,18 +5187,21 @@ impl ChatViewPanel {
         // placeholder, and that row construction cannot consume its duration.
         Self::start_chat_switch_animation(&self.inner);
 
-        // Damage the surface on the next idle pass so GTK4's GL renderer
-        // paints newly added history bubbles without unmapping/remapping the
-        // whole message tree.
+        // Pin to the true bottom across initial window layout / font-wrapping /
+        // avatar-sizing passes so the first chat loaded at startup never leaves
+        // the bottom messages cut off below the viewport.
         {
             let inner_w = Rc::downgrade(&self.inner);
             let epoch = self.inner.view_epoch.get();
-            glib::idle_add_local_once(move || {
+            let pin_bottom = move |trigger_resize: bool| {
                 let Some(inner) = inner_w.upgrade() else {
                     return;
                 };
                 if inner.view_epoch.get() != epoch {
                     return;
+                }
+                if trigger_resize {
+                    inner.messages_box.queue_resize();
                 }
                 inner.messages_box.queue_draw();
                 if inner.at_bottom.get() {
@@ -5207,7 +5210,15 @@ impl ChatViewPanel {
                     adj.set_value((adj.upper() - adj.page_size()).max(0.0));
                     inner.shifting.set(false);
                 }
-            });
+            };
+            let p0 = pin_bottom.clone();
+            glib::idle_add_local_once(move || p0(false));
+            for (ms, resize) in [(60u64, true), (180, false), (380, false)] {
+                let p = pin_bottom.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || {
+                    p(resize);
+                });
+            }
         }
     }
 
@@ -5313,7 +5324,7 @@ impl ChatViewPanel {
                 // Residual race: the server echo already rendered a bubble under
                 // real_id (it won the race against this confirm). Drop the
                 // optimistic widget instead of stacking a second one.
-                self.inner.messages_box.remove(bubble.widget());
+                Self::remove_bubble_widget(&self.inner.messages_box, bubble.widget());
             } else {
                 bubble.update_receipt(&ReceiptStatus::Sent);
                 bubbles.insert(real_id.to_string(), bubble);
@@ -5741,7 +5752,7 @@ impl ChatViewPanel {
                 // Remove old bubble and fall through to create a new one
                 let mut bubbles = inner.bubbles.borrow_mut();
                 if let Some(old) = bubbles.remove(&msg.id) {
-                    inner.messages_box.remove(old.widget());
+                    Self::remove_bubble_widget(&inner.messages_box, old.widget());
                 }
                 drop(bubbles);
             } else {
@@ -5764,7 +5775,7 @@ impl ChatViewPanel {
         let animations_enabled = gtk4::Settings::default()
             .map(|settings| settings.is_gtk_enable_animations())
             .unwrap_or(true);
-        if animate && animations_enabled {
+        if animate && animations_enabled && !inner.prepending.get() {
             let cls = if msg.is_from_me && msg.id.starts_with("tmp-") {
                 "bubble-send-launch"
             } else {
@@ -5780,9 +5791,23 @@ impl ChatViewPanel {
             glib::timeout_add_local_once(std::time::Duration::from_millis(1350), move || {
                 bubble_shimmer.remove_css_class("live-fresh-shimmer");
             });
-        }
 
-        inner.messages_box.append(bubble.widget());
+            // Wrap live incoming/outgoing bubbles in a SlideUp Revealer so the
+            // bubble smoothly grows from 0px → full height and pushes all
+            // existing messages upward out of / from behind the message bar.
+            let rev = gtk4::Revealer::new();
+            rev.set_transition_type(gtk4::RevealerTransitionType::SlideUp);
+            rev.set_transition_duration(280);
+            rev.set_reveal_child(false);
+            rev.set_child(Some(bubble.widget()));
+            inner.messages_box.append(&rev);
+            let rev_c = rev.clone();
+            glib::idle_add_local_once(move || {
+                rev_c.set_reveal_child(true);
+            });
+        } else {
+            inner.messages_box.append(bubble.widget());
+        }
         if inner.prepending.get() {
             inner
                 .rendered
@@ -5821,6 +5846,18 @@ impl ChatViewPanel {
         }
 
         Self::scroll_if_at_bottom(inner);
+    }
+
+    /// Remove a bubble widget from `messages_box`, handling both direct children
+    /// (history bubbles) and `Revealer`-wrapped live bubbles.
+    fn remove_bubble_widget(messages_box: &Box, widget: &gtk4::Box) {
+        if let Some(parent) = widget.parent() {
+            if parent == *messages_box {
+                messages_box.remove(widget);
+            } else if parent.parent().as_ref() == Some(messages_box.upcast_ref::<gtk4::Widget>()) {
+                messages_box.remove(&parent);
+            }
+        }
     }
 
     pub fn set_media_loaded(
