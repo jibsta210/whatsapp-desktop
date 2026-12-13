@@ -3657,7 +3657,23 @@ fn message_to_incoming(m: &GmMessage) -> Option<IncomingMessage> {
     // Tag the message ID with `gm:` so the bubble renderer can identify the
     // origin protocol even after the chat_id gets rewritten to a WhatsApp
     // JID by the Phase 2 merge. (See `MessageSource::from_message`.)
-    let tagged_id = if m.message_id.starts_with(CHAT_PREFIX) {
+    //
+    // CRITICAL: Google Messages live-push events frequently omit `message_id`
+    // (empty string). Previously that produced `tagged_id == "gm:"` for EVERY
+    // such push, so `recent_msgs.check_and_record("gm:")` dropped every single
+    // subsequent live SMS / 2FA code for the rest of the session as a "dup"!
+    // Synthesise a deterministic content+timestamp hash when `message_id` is
+    // empty so true retransmissions still dedup while distinct pushes never collide.
+    let tagged_id = if m.message_id.is_empty() {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        m.conversation_id.hash(&mut h);
+        m.participant_id.hash(&mut h);
+        ts_s.hash(&mut h);
+        text.hash(&mut h);
+        media_filename.hash(&mut h);
+        format!("{CHAT_PREFIX}anon-{ts_s}-{:016x}", h.finish())
+    } else if m.message_id.starts_with(CHAT_PREFIX) {
         m.message_id.clone()
     } else {
         format!("{CHAT_PREFIX}{}", m.message_id)

@@ -930,7 +930,9 @@ pub fn detect_two_factor_code(body: &str) -> Option<String> {
     if !KEYWORDS.iter().any(|kw| lower.contains(kw)) {
         return None;
     }
+
     let bytes = body.as_bytes();
+    let mut best: Option<(i32, String)> = None;
     let mut i = 0;
     while i < bytes.len() {
         if !bytes[i].is_ascii_digit() {
@@ -939,26 +941,74 @@ pub fn detect_two_factor_code(body: &str) -> Option<String> {
         }
         let start = i;
         let mut digits = String::new();
+        let mut has_hyphen = false;
         while i < bytes.len() {
             let c = bytes[i] as char;
             if c.is_ascii_digit() {
                 digits.push(c);
                 i += 1;
             } else if c == '-' && (i + 1 < bytes.len()) && (bytes[i + 1] as char).is_ascii_digit() {
+                has_hyphen = true;
                 i += 1;
             } else {
                 break;
             }
         }
-        if digits.len() >= 4 && digits.len() <= 8 {
-            let prev_char: String = body[..start].chars().rev().take(3).collect();
-            if digits.len() == 4 && prev_char.contains('/') {
-                continue;
-            }
-            return Some(digits);
+        if digits.len() < 4 || digits.len() > 8 {
+            continue;
+        }
+
+        let before = &lower[..start];
+        let before_trimmed = before.trim_end();
+
+        // Skip dates like "05/2026"
+        if digits.len() == 4 && before_trimmed.ends_with('/') {
+            continue;
+        }
+        // Skip phone numbers like "+1(866) 317-0239" or "Call: 800-555-1234"
+        if has_hyphen && digits.len() == 7 && (before_trimmed.ends_with(')') || before_trimmed.ends_with('-')) {
+            continue;
+        }
+        if before_trimmed.ends_with("call:")
+            || before_trimmed.ends_with("call ")
+            || before_trimmed.ends_with("tel:")
+            || before_trimmed.ends_with('+')
+        {
+            continue;
+        }
+        // Skip card / account suffixes like "Card ending in 41008"
+        if before_trimmed.ends_with("ending in")
+            || before_trimmed.ends_with("ending with")
+            || before_trimmed.ends_with("card")
+            || before_trimmed.ends_with("acct")
+            || before_trimmed.ends_with("account")
+        {
+            continue;
+        }
+
+        // Score candidates: prefer numbers immediately preceded by "is", ":",
+        // "g-", or at the very start of the message, and prefer 6-digit OTPs.
+        let mut score = 0i32;
+        if digits.len() == 6 {
+            score += 3;
+        }
+        if start == 0
+            || before_trimmed.ends_with("is")
+            || before_trimmed.ends_with(':')
+            || before_trimmed.ends_with("g-")
+            || before_trimmed.ends_with("code")
+            || before_trimmed.ends_with("otp")
+            || before_trimmed.ends_with("pin")
+            || before_trimmed.ends_with("passcode")
+        {
+            score += 5;
+        }
+
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((score, digits));
         }
     }
-    None
+    best.map(|(_, d)| d)
 }
 
 impl MessageSource {
