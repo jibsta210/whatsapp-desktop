@@ -184,6 +184,19 @@ pub fn start_capture() -> Result<(Child, PathBuf), String> {
     Ok((child, pcm_path))
 }
 
+/// Cancel an in-progress capture without transcribing (runs off the GTK thread).
+pub fn cancel_capture(child: Option<Child>, pcm_path: PathBuf) {
+    std::thread::spawn(move || {
+        if let Some(mut c) = child {
+            unsafe {
+                libc::kill(c.id() as i32, libc::SIGINT);
+            }
+            let _ = c.wait();
+        }
+        let _ = std::fs::remove_file(&pcm_path);
+    });
+}
+
 /// Stop capture, transcribe on the background Parakeet worker, and invoke
 /// `on_done` on the GTK main thread with the transcribed text (or error).
 pub fn stop_and_transcribe(

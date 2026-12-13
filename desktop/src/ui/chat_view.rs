@@ -840,6 +840,63 @@ impl ChatViewPanel {
         input_frame.append(&send_button);
         input_bar.append(&input_frame);
 
+        // ── Paseo-style voice dictation bar (replaces input_frame while listening) ──
+        let dictation_bar = Box::new(Orientation::Horizontal, 0);
+        dictation_bar.add_css_class("voice-dictation-bar");
+        dictation_bar.set_hexpand(true);
+        dictation_bar.set_visible(false);
+
+        let dict_center_box = gtk4::CenterBox::new();
+        dict_center_box.set_hexpand(true);
+
+        let dict_cancel_btn = Button::from_icon_name("window-close-symbolic");
+        dict_cancel_btn.add_css_class("flat");
+        dict_cancel_btn.add_css_class("voice-bar-cancel");
+        dict_cancel_btn.set_valign(Align::Center);
+        dict_cancel_btn.set_tooltip_text(Some("Cancel dictation"));
+
+        let dict_status_box = Box::new(Orientation::Horizontal, 6);
+        dict_status_box.set_valign(Align::Center);
+        dict_status_box.set_halign(Align::Center);
+        let dict_dots_box = Box::new(Orientation::Horizontal, 5);
+        dict_dots_box.set_valign(Align::Center);
+        for cls in ["voice-wave-dot-1", "voice-wave-dot-2", "voice-wave-dot-3"] {
+            let dot = Box::new(Orientation::Horizontal, 0);
+            dot.add_css_class("voice-wave-dot");
+            dot.add_css_class(cls);
+            dot.set_valign(Align::Center);
+            dict_dots_box.append(&dot);
+        }
+        let dict_timer_label = Label::new(Some("00:00"));
+        dict_timer_label.add_css_class("voice-timer-label");
+        dict_timer_label.set_margin_start(6);
+        dict_status_box.append(&dict_dots_box);
+        dict_status_box.append(&dict_timer_label);
+
+        let dict_actions_box = Box::new(Orientation::Horizontal, 8);
+        dict_actions_box.set_valign(Align::Center);
+
+        let dict_edit_btn = Button::from_icon_name("document-edit-symbolic");
+        dict_edit_btn.add_css_class("flat");
+        dict_edit_btn.add_css_class("voice-bar-edit");
+        dict_edit_btn.set_valign(Align::Center);
+        dict_edit_btn.set_tooltip_text(Some("Transcribe to text box to edit"));
+
+        let dict_send_btn = Button::from_icon_name("go-up-symbolic");
+        dict_send_btn.add_css_class("flat");
+        dict_send_btn.add_css_class("voice-bar-send");
+        dict_send_btn.set_valign(Align::Center);
+        dict_send_btn.set_tooltip_text(Some("Transcribe & send immediately"));
+
+        dict_actions_box.append(&dict_edit_btn);
+        dict_actions_box.append(&dict_send_btn);
+
+        dict_center_box.set_start_widget(Some(&dict_cancel_btn));
+        dict_center_box.set_center_widget(Some(&dict_status_box));
+        dict_center_box.set_end_widget(Some(&dict_actions_box));
+        dictation_bar.append(&dict_center_box);
+        input_bar.append(&dictation_bar);
+
         // ── Forward bar (hidden until forward mode) ──
         let forward_bar = Box::new(Orientation::Horizontal, 8);
         forward_bar.set_margin_start(8);
@@ -1899,54 +1956,59 @@ impl ChatViewPanel {
             });
             mic_btn.add_controller(right_click);
 
-            // Left-click on mic button toggles local voice dictation (Parakeet TDT)
-            // directly into the message composer.
+            // Left-click on mic button opens the Paseo-style voice dictation bar
+            // (blue pill with cancel ✕, animated listening dots + timer, edit ✎, send ↑).
             let dictating: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+            let dict_seq: Rc<Cell<u64>> = Rc::new(Cell::new(0));
             let dict_child: Rc<RefCell<Option<std::process::Child>>> = Rc::new(RefCell::new(None));
             let dict_path: Rc<RefCell<Option<std::path::PathBuf>>> = Rc::new(RefCell::new(None));
-            let mic_btn_d = mic_btn.clone();
-            let inner_d = inner.clone();
-            let rec_check = recording.clone();
-            let sar_check = stop_and_review.clone();
-            mic_btn.connect_clicked(move |_| {
-                // If currently recording a voice note (started via right-click), stop it.
-                if rec_check.get() {
-                    (sar_check)();
-                    return;
-                }
-                if !dictating.get() {
-                    match crate::ui::voice_dictation::start_capture() {
-                        Ok((child, path)) => {
-                            *dict_child.borrow_mut() = Some(child);
-                            *dict_path.borrow_mut() = Some(path);
-                            dictating.set(true);
-                            mic_btn_d.set_icon_name("media-playback-stop-symbolic");
-                            mic_btn_d.add_css_class("destructive-action");
-                            mic_btn_d.set_tooltip_text(Some("Listening… click to transcribe"));
-                        }
-                        Err(e) => {
-                            log::warn!("voice-dictation start failed: {e}");
-                            mic_btn_d.set_tooltip_text(Some(&format!("Dictation error: {e}")));
-                        }
+
+            // Helper: finish dictation (auto_send = true sends immediately, false puts in input to edit)
+            let finish_dictation: Rc<dyn Fn(bool)> = {
+                let dictating = dictating.clone();
+                let dict_seq = dict_seq.clone();
+                let dict_child = dict_child.clone();
+                let dict_path = dict_path.clone();
+                let input_frame = input_frame.clone();
+                let dictation_bar = dictation_bar.clone();
+                let dict_timer_label = dict_timer_label.clone();
+                let dict_edit_btn = dict_edit_btn.clone();
+                let dict_send_btn = dict_send_btn.clone();
+                let dict_cancel_btn = dict_cancel_btn.clone();
+                let mic_btn_err = mic_btn.clone();
+                let inner_d = inner.clone();
+                Rc::new(move |auto_send: bool| {
+                    if !dictating.get() {
+                        return;
                     }
-                } else {
                     dictating.set(false);
-                    mic_btn_d.set_icon_name("audio-input-microphone-symbolic");
-                    mic_btn_d.remove_css_class("destructive-action");
-                    mic_btn_d.set_tooltip_text(Some(
-                        "Voice dictation (click to start/stop, right-click for voice note)",
-                    ));
+                    dict_seq.set(dict_seq.get().wrapping_add(1));
+
                     let child = dict_child.borrow_mut().take();
                     let Some(path) = dict_path.borrow_mut().take() else {
+                        dictation_bar.set_visible(false);
+                        input_frame.set_visible(true);
                         return;
                     };
-                    inner_d.ai_spinner.set_visible(true);
-                    inner_d.ai_spinner.start();
+
+                    dict_timer_label.set_text("Transcribing…");
+                    dict_edit_btn.set_sensitive(false);
+                    dict_send_btn.set_sensitive(false);
+                    dict_cancel_btn.set_sensitive(false);
+
+                    let input_frame_c = input_frame.clone();
+                    let dictation_bar_c = dictation_bar.clone();
+                    let edit_c = dict_edit_btn.clone();
+                    let send_c = dict_send_btn.clone();
+                    let cancel_c = dict_cancel_btn.clone();
+                    let mic_err = mic_btn_err.clone();
                     let inner_done = inner_d.clone();
-                    let mic_btn_err = mic_btn_d.clone();
                     crate::ui::voice_dictation::stop_and_transcribe(child, path, move |res| {
-                        inner_done.ai_spinner.stop();
-                        inner_done.ai_spinner.set_visible(false);
+                        edit_c.set_sensitive(true);
+                        send_c.set_sensitive(true);
+                        cancel_c.set_sensitive(true);
+                        dictation_bar_c.set_visible(false);
+                        input_frame_c.set_visible(true);
                         match res {
                             Ok(text) if !text.is_empty() => {
                                 let buf = inner_done.input_view.buffer();
@@ -1961,18 +2023,123 @@ impl ChatViewPanel {
                                     end = buf.end_iter();
                                 }
                                 buf.insert(&mut end, &text);
+                                if auto_send {
+                                    Self::do_send(&inner_done);
+                                } else {
+                                    inner_done.input_view.grab_focus();
+                                }
+                            }
+                            Ok(_) => {
                                 inner_done.input_view.grab_focus();
                             }
-                            Ok(_) => {}
                             Err(e) => {
                                 log::warn!("voice-dictation failed: {e}");
-                                mic_btn_err
-                                    .set_tooltip_text(Some(&format!("Dictation error: {e}")));
+                                mic_err.set_tooltip_text(Some(&format!("Dictation error: {e}")));
                             }
                         }
                     });
-                }
-            });
+                })
+            };
+
+            // Wire Cancel (✕)
+            {
+                let dictating = dictating.clone();
+                let dict_seq = dict_seq.clone();
+                let dict_child = dict_child.clone();
+                let dict_path = dict_path.clone();
+                let input_frame = input_frame.clone();
+                let dictation_bar = dictation_bar.clone();
+                let inner_c = inner.clone();
+                dict_cancel_btn.connect_clicked(move |_| {
+                    if !dictating.get() {
+                        return;
+                    }
+                    dictating.set(false);
+                    dict_seq.set(dict_seq.get().wrapping_add(1));
+                    let child = dict_child.borrow_mut().take();
+                    if let Some(path) = dict_path.borrow_mut().take() {
+                        crate::ui::voice_dictation::cancel_capture(child, path);
+                    }
+                    dictation_bar.set_visible(false);
+                    input_frame.set_visible(true);
+                    inner_c.input_view.grab_focus();
+                });
+            }
+
+            // Wire Edit (✎) → transcribe into composer for review/editing
+            {
+                let finish = finish_dictation.clone();
+                dict_edit_btn.connect_clicked(move |_| {
+                    (finish)(false);
+                });
+            }
+
+            // Wire Send (↑) → transcribe & send immediately
+            {
+                let finish = finish_dictation.clone();
+                dict_send_btn.connect_clicked(move |_| {
+                    (finish)(true);
+                });
+            }
+
+            // Wire Mic button click → start listening & show dictation bar
+            {
+                let mic_btn_d = mic_btn.clone();
+                let rec_check = recording.clone();
+                let sar_check = stop_and_review.clone();
+                let input_frame = input_frame.clone();
+                let dictation_bar = dictation_bar.clone();
+                let dict_timer_label = dict_timer_label.clone();
+                let dict_edit_btn = dict_edit_btn.clone();
+                let dict_send_btn = dict_send_btn.clone();
+                let dict_cancel_btn = dict_cancel_btn.clone();
+                mic_btn.connect_clicked(move |_| {
+                    if rec_check.get() {
+                        (sar_check)();
+                        return;
+                    }
+                    if dictating.get() {
+                        return;
+                    }
+                    match crate::ui::voice_dictation::start_capture() {
+                        Ok((child, path)) => {
+                            *dict_child.borrow_mut() = Some(child);
+                            *dict_path.borrow_mut() = Some(path);
+                            dictating.set(true);
+                            let seq = dict_seq.get().wrapping_add(1);
+                            dict_seq.set(seq);
+
+                            dict_timer_label.set_text("00:00");
+                            dict_edit_btn.set_sensitive(true);
+                            dict_send_btn.set_sensitive(true);
+                            dict_cancel_btn.set_sensitive(true);
+                            input_frame.set_visible(false);
+                            dictation_bar.set_visible(true);
+
+                            let started = std::time::Instant::now();
+                            let seq_ref = dict_seq.clone();
+                            let timer_lbl = dict_timer_label.clone();
+                            glib::timeout_add_local(
+                                std::time::Duration::from_millis(250),
+                                move || {
+                                    if seq_ref.get() != seq {
+                                        return glib::ControlFlow::Break;
+                                    }
+                                    let secs = started.elapsed().as_secs();
+                                    let mins = secs / 60;
+                                    let rem = secs % 60;
+                                    timer_lbl.set_text(&format!("{mins:02}:{rem:02}"));
+                                    glib::ControlFlow::Continue
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!("voice-dictation start failed: {e}");
+                            mic_btn_d.set_tooltip_text(Some(&format!("Dictation error: {e}")));
+                        }
+                    }
+                });
+            }
         }
 
         // Live search filtering

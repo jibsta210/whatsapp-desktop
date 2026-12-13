@@ -158,6 +158,68 @@ box.message-bubble-in .error {
 .typing-dot-2 { animation-delay: 0.2s; }
 .typing-dot-3 { animation-delay: 0.4s; }
 
+/* Paseo-style voice dictation bar (in app theme accent colors) */
+box.voice-dictation-bar {
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+    border-radius: 9999px;
+    padding: 5px 10px;
+    min-height: 44px;
+}
+button.voice-bar-cancel {
+    background-color: rgba(0, 0, 0, 0.22);
+    color: @accent_fg_color;
+    border-radius: 9999px;
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0;
+}
+button.voice-bar-cancel:hover {
+    background-color: rgba(0, 0, 0, 0.34);
+}
+button.voice-bar-edit {
+    background-color: rgba(255, 255, 255, 0.24);
+    color: @accent_fg_color;
+    border-radius: 9999px;
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0;
+}
+button.voice-bar-edit:hover {
+    background-color: rgba(255, 255, 255, 0.36);
+}
+button.voice-bar-send {
+    background-color: @accent_fg_color;
+    color: @accent_bg_color;
+    border-radius: 9999px;
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0;
+}
+button.voice-bar-send:hover {
+    opacity: 0.90;
+}
+@keyframes voice-wave-pulse {
+    0%, 100% { opacity: 0.45; }
+    50%      { opacity: 1.0; }
+}
+.voice-wave-dot {
+    min-width: 6px;
+    min-height: 13px;
+    border-radius: 9999px;
+    background-color: alpha(@accent_fg_color, 0.85);
+    animation: voice-wave-pulse 1.0s infinite ease-in-out;
+}
+.voice-wave-dot-1 { animation-delay: 0s; }
+.voice-wave-dot-2 { animation-delay: 0.2s; }
+.voice-wave-dot-3 { animation-delay: 0.4s; }
+label.voice-timer-label {
+    color: @accent_fg_color;
+    font-weight: 700;
+    font-size: 1.02em;
+    font-variant-numeric: tabular-nums;
+}
+
 /* Icon rail (left nav panel) */
 box.icon-rail {
     background-color: alpha(@window_bg_color, 0.98);
