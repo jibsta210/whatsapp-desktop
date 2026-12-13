@@ -1957,11 +1957,14 @@ impl ChatViewPanel {
             mic_btn.add_controller(right_click);
 
             // Left-click on mic button opens the Paseo-style voice dictation bar
-            // (blue pill with cancel ✕, animated listening dots + timer, edit ✎, send ↑).
+            // (themed pill with cancel ✕, animated listening dots + timer, edit ✎, send ↑).
             let dictating: Rc<Cell<bool>> = Rc::new(Cell::new(false));
             let dict_seq: Rc<Cell<u64>> = Rc::new(Cell::new(0));
             let dict_child: Rc<RefCell<Option<std::process::Child>>> = Rc::new(RefCell::new(None));
             let dict_path: Rc<RefCell<Option<std::path::PathBuf>>> = Rc::new(RefCell::new(None));
+            // Pin the chat_id where dictation was started so switching chats
+            // mid-dictation or mid-transcription can NEVER send into another chat.
+            let dict_chat_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
             // Helper: finish dictation (auto_send = true sends immediately, false puts in input to edit)
             let finish_dictation: Rc<dyn Fn(bool)> = {
@@ -1969,6 +1972,7 @@ impl ChatViewPanel {
                 let dict_seq = dict_seq.clone();
                 let dict_child = dict_child.clone();
                 let dict_path = dict_path.clone();
+                let dict_chat_id = dict_chat_id.clone();
                 let input_frame = input_frame.clone();
                 let dictation_bar = dictation_bar.clone();
                 let dict_timer_label = dict_timer_label.clone();
@@ -1984,14 +1988,57 @@ impl ChatViewPanel {
                     dictating.set(false);
                     dict_seq.set(dict_seq.get().wrapping_add(1));
 
+                    let target_chat_id = dict_chat_id
+                        .borrow_mut()
+                        .take()
+                        .or_else(|| inner_d.current_chat_id.borrow().clone());
                     let child = dict_child.borrow_mut().take();
                     let Some(path) = dict_path.borrow_mut().take() else {
                         dictation_bar.set_visible(false);
                         input_frame.set_visible(true);
                         return;
                     };
+                    let Some(target_chat_id) = target_chat_id else {
+                        crate::ui::voice_dictation::cancel_capture(child, path);
+                        dictation_bar.set_visible(false);
+                        input_frame.set_visible(true);
+                        return;
+                    };
+
+                    // Capture any existing draft & reply context belonging to
+                    // `target_chat_id` right now before async transcription runs.
+                    let in_target_now =
+                        inner_d.current_chat_id.borrow().as_deref() == Some(target_chat_id.as_str());
+                    let captured_prefix = if auto_send {
+                        if in_target_now {
+                            let buf = inner_d.input_view.buffer();
+                            let existing = buf
+                                .text(&buf.start_iter(), &buf.end_iter(), false)
+                                .to_string();
+                            buf.set_text("");
+                            existing
+                        } else {
+                            inner_d
+                                .drafts
+                                .borrow_mut()
+                                .remove(&target_chat_id)
+                                .unwrap_or_default()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let captured_reply = if auto_send && in_target_now {
+                        let r = inner_d.reply_context.borrow_mut().take();
+                        if r.is_some() {
+                            inner_d.reply_bar.set_visible(false);
+                        }
+                        r
+                    } else {
+                        None
+                    };
 
                     dict_timer_label.set_text("Transcribing…");
+                    dictation_bar.add_css_class("voice-bar-transcribing");
                     dict_edit_btn.set_sensitive(false);
                     dict_send_btn.set_sensitive(false);
                     dict_cancel_btn.set_sensitive(false);
@@ -2007,30 +2054,103 @@ impl ChatViewPanel {
                         edit_c.set_sensitive(true);
                         send_c.set_sensitive(true);
                         cancel_c.set_sensitive(true);
+                        dictation_bar_c.remove_css_class("voice-bar-transcribing");
                         dictation_bar_c.set_visible(false);
                         input_frame_c.set_visible(true);
+
+                        let still_in_target = inner_done.current_chat_id.borrow().as_deref()
+                            == Some(target_chat_id.as_str());
+
                         match res {
                             Ok(text) if !text.is_empty() => {
-                                let buf = inner_done.input_view.buffer();
-                                let existing = buf
-                                    .text(&buf.start_iter(), &buf.end_iter(), false)
-                                    .to_string();
-                                let mut end = buf.end_iter();
-                                if !existing.is_empty()
-                                    && !existing.ends_with(char::is_whitespace)
-                                {
-                                    buf.insert(&mut end, " ");
-                                    end = buf.end_iter();
-                                }
-                                buf.insert(&mut end, &text);
                                 if auto_send {
-                                    Self::do_send(&inner_done);
-                                } else {
+                                    let combined = if captured_prefix.trim().is_empty() {
+                                        text
+                                    } else if captured_prefix.ends_with(char::is_whitespace) {
+                                        format!("{captured_prefix}{text}")
+                                    } else {
+                                        format!("{captured_prefix} {text}")
+                                    };
+                                    if still_in_target {
+                                        // Restore captured reply & text into the active chat
+                                        // and send via the normal optimistic-bubble path.
+                                        if let Some(r) = captured_reply {
+                                            *inner_done.reply_context.borrow_mut() = Some(r);
+                                        }
+                                        let buf = inner_done.input_view.buffer();
+                                        buf.set_text(&combined);
+                                        Self::do_send(&inner_done);
+                                    } else {
+                                        // User already switched to another chat! Send
+                                        // strictly to `target_chat_id` without touching
+                                        // the newly opened chat's composer or bubbles.
+                                        let bridge = inner_done.bridge.clone();
+                                        let dest_chat = target_chat_id.clone();
+                                        let reply_for_send = captured_reply;
+                                        let dispatch = move |final_text: String| {
+                                            let routed =
+                                                ChatViewPanel::resolve_send_target(&dest_chat);
+                                            let tmp_id = gen_tmp_id();
+                                            if let Some((quoted_msg_id, quoted_sender, _, _)) =
+                                                reply_for_send
+                                            {
+                                                bridge.send_command(WaCommand::SendReply {
+                                                    chat_id: routed,
+                                                    text: final_text,
+                                                    quoted_msg_id,
+                                                    quoted_sender,
+                                                    tmp_id,
+                                                    mentioned_jids: Vec::new(),
+                                                });
+                                            } else {
+                                                bridge.send_command(WaCommand::SendText {
+                                                    chat_id: routed,
+                                                    text: final_text,
+                                                    tmp_id,
+                                                    mentioned_jids: Vec::new(),
+                                                });
+                                            }
+                                        };
+                                        if inner_done.ac_delay_send.get() {
+                                            crate::ui::autocorrect::correct_for_send(
+                                                combined, dispatch,
+                                            );
+                                        } else {
+                                            dispatch(combined);
+                                        }
+                                    }
+                                } else if still_in_target {
+                                    let buf = inner_done.input_view.buffer();
+                                    let existing = buf
+                                        .text(&buf.start_iter(), &buf.end_iter(), false)
+                                        .to_string();
+                                    let mut end = buf.end_iter();
+                                    if !existing.is_empty()
+                                        && !existing.ends_with(char::is_whitespace)
+                                    {
+                                        buf.insert(&mut end, " ");
+                                        end = buf.end_iter();
+                                    }
+                                    buf.insert(&mut end, &text);
                                     inner_done.input_view.grab_focus();
+                                } else {
+                                    // User switched chats while transcribing for Edit —
+                                    // store in the original chat's draft, never the new chat.
+                                    let mut drafts = inner_done.drafts.borrow_mut();
+                                    let entry = drafts.entry(target_chat_id).or_default();
+                                    if !entry.is_empty() && !entry.ends_with(char::is_whitespace) {
+                                        entry.push(' ');
+                                    }
+                                    entry.push_str(&text);
                                 }
                             }
                             Ok(_) => {
-                                inner_done.input_view.grab_focus();
+                                if still_in_target {
+                                    if !captured_prefix.is_empty() {
+                                        inner_done.input_view.buffer().set_text(&captured_prefix);
+                                    }
+                                    inner_done.input_view.grab_focus();
+                                }
                             }
                             Err(e) => {
                                 log::warn!("voice-dictation failed: {e}");
@@ -2047,6 +2167,7 @@ impl ChatViewPanel {
                 let dict_seq = dict_seq.clone();
                 let dict_child = dict_child.clone();
                 let dict_path = dict_path.clone();
+                let dict_chat_id = dict_chat_id.clone();
                 let input_frame = input_frame.clone();
                 let dictation_bar = dictation_bar.clone();
                 let inner_c = inner.clone();
@@ -2056,6 +2177,7 @@ impl ChatViewPanel {
                     }
                     dictating.set(false);
                     dict_seq.set(dict_seq.get().wrapping_add(1));
+                    *dict_chat_id.borrow_mut() = None;
                     let child = dict_child.borrow_mut().take();
                     if let Some(path) = dict_path.borrow_mut().take() {
                         crate::ui::voice_dictation::cancel_capture(child, path);
@@ -2093,6 +2215,8 @@ impl ChatViewPanel {
                 let dict_edit_btn = dict_edit_btn.clone();
                 let dict_send_btn = dict_send_btn.clone();
                 let dict_cancel_btn = dict_cancel_btn.clone();
+                let inner_start = inner.clone();
+                let dict_chat_id = dict_chat_id.clone();
                 mic_btn.connect_clicked(move |_| {
                     if rec_check.get() {
                         (sar_check)();
@@ -2101,10 +2225,14 @@ impl ChatViewPanel {
                     if dictating.get() {
                         return;
                     }
+                    let Some(active_chat) = inner_start.current_chat_id.borrow().clone() else {
+                        return;
+                    };
                     match crate::ui::voice_dictation::start_capture() {
                         Ok((child, path)) => {
                             *dict_child.borrow_mut() = Some(child);
                             *dict_path.borrow_mut() = Some(path);
+                            *dict_chat_id.borrow_mut() = Some(active_chat);
                             dictating.set(true);
                             let seq = dict_seq.get().wrapping_add(1);
                             dict_seq.set(seq);
@@ -3353,8 +3481,15 @@ impl ChatViewPanel {
             return;
         }
 
-        // Clear input immediately so it feels instant to the user
+        // Clear input immediately so it feels instant to the user, with a
+        // subtle upward composer recoil as the bubble launches out of it.
         buf.set_text("");
+        inner.input_bar.remove_css_class("composer-launch");
+        inner.input_bar.add_css_class("composer-launch");
+        let ib_c = inner.input_bar.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(240), move || {
+            ib_c.remove_css_class("composer-launch");
+        });
 
         let tmp_id = gen_tmp_id();
         let now_ts = std::time::SystemTime::now()
@@ -5627,10 +5762,15 @@ impl ChatViewPanel {
             .map(|settings| settings.is_gtk_enable_animations())
             .unwrap_or(true);
         if animate && animations_enabled {
-            bubble.widget().add_css_class("bubble-enter");
+            let cls = if msg.is_from_me && msg.id.starts_with("tmp-") {
+                "bubble-send-launch"
+            } else {
+                "bubble-enter"
+            };
+            bubble.widget().add_css_class(cls);
             let bubble_w = bubble.widget().clone();
             glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
-                bubble_w.remove_css_class("bubble-enter");
+                bubble_w.remove_css_class(cls);
             });
         }
 

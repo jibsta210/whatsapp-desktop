@@ -448,6 +448,43 @@ box.bubble-enter.bubble-row-out {
 box.bubble-enter.bubble-row-in {
     animation: bubble-slide-in-left 0.38s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
+
+/* Outgoing send launch: lifts upward out of the composer / Parakeet bar and
+ * morphs from the rounded accent pill into the final outgoing bubble. */
+@keyframes bubble-launch-up {
+    0%   { opacity: 0.15; transform: translateY(48px) scaleX(0.92) scaleY(0.78); }
+    65%  { opacity: 1.0;  transform: translateY(-4px) scaleX(1.01) scaleY(1.02); }
+    100% { opacity: 1.0;  transform: translateY(0px)  scaleX(1.0)  scaleY(1.0); }
+}
+@keyframes bubble-morph-pill {
+    0%   { background-color: @accent_bg_color; border-radius: 22px; }
+    100% { border-radius: 12px; }
+}
+box.bubble-send-launch {
+    animation: bubble-launch-up 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+box.bubble-send-launch box.message-bubble-out {
+    animation: bubble-morph-pill 0.44s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Subtle upward lift/recoil on the composer as a message launches out of it */
+@keyframes composer-recoil {
+    0%   { transform: translateY(0px); }
+    35%  { transform: translateY(-3px); }
+    100% { transform: translateY(0px); }
+}
+box.composer-launch {
+    animation: composer-recoil 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Shimmer while Parakeet is transcribing before handing off to the bubble */
+@keyframes voice-transcribing-shimmer {
+    0%, 100% { opacity: 1.0;  transform: scale(1.0); }
+    50%      { opacity: 0.82; transform: scale(0.99); }
+}
+box.voice-dictation-bar.voice-bar-transcribing {
+    animation: voice-transcribing-shimmer 0.7s ease-in-out infinite;
+}
 /* System / centered bubbles — gentle bouncy pop up */
 @keyframes bubble-fade-in {
     0%   { opacity: 0; transform: translateY(10px) scale(0.94); }
