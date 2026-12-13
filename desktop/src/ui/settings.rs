@@ -85,7 +85,7 @@ fn default_theme() -> String {
 }
 
 fn default_color_theme() -> String {
-    "zinc".to_string()
+    "ghostty".to_string()
 }
 
 fn default_update_channel() -> String {
@@ -109,7 +109,7 @@ impl Default for AppSettings {
             deepseek_api_key: String::new(),
             ai_model: "gemini".to_string(),
             theme: "dark".to_string(),
-            color_theme: "zinc".to_string(),
+            color_theme: "ghostty".to_string(),
             zoom_level: 0.0, // 0.0 = auto-detect
             sidebar_width: None,
             close_to_tray: true,
@@ -1072,7 +1072,12 @@ fn render_qr_widget(url: &str, size: i32) -> gtk4::DrawingArea {
 
 /// All available Paseo-inspired color themes: (id, display_name).
 pub const COLOR_THEMES: &[(&str, &str)] = &[
+    ("ghostty", "Ghostty"),
     ("zinc", "Zinc"),
+    ("claude", "Claude"),
+    ("midnight", "Midnight"),
+    ("jade", "Jade"),
+    ("pure-black", "Pure Black"),
     ("slate", "Slate"),
     ("neutral", "Neutral"),
     ("stone", "Stone"),
@@ -1112,7 +1117,12 @@ fn palette_for(id: &str, dark: bool) -> Option<ThemePalette> {
     }
     if !dark {
         let (accent_bg, accent_fg, bubble_out, bubble_out_fg) = match id {
+            "ghostty" => ("#35568e", "#ffffff", "#4a6ba8", "#ffffff"),
             "zinc" => ("#18181b", "#fafafa", "#27272a", "#fafafa"),
+            "claude" => ("#d97757", "#ffffff", "#c46243", "#ffffff"),
+            "midnight" => ("#35568e", "#ffffff", "#35568e", "#ffffff"),
+            "jade" => ("#047857", "#ffffff", "#059669", "#ffffff"),
+            "pure-black" => ("#000000", "#ffffff", "#111111", "#ffffff"),
             "slate" => ("#0f172a", "#f8fafc", "#1e293b", "#f8fafc"),
             "neutral" => ("#171717", "#fafafa", "#262626", "#fafafa"),
             "stone" => ("#1c1917", "#fafaf9", "#292524", "#fafaf9"),
@@ -1147,6 +1157,81 @@ fn palette_for(id: &str, dark: bool) -> Option<ThemePalette> {
     }
 
     let p = match id {
+        "ghostty" => ThemePalette {
+            window_bg: "#232730",
+            view_bg: "#282c36",
+            header_bg: "#2c313c",
+            card_bg: "#343a47",
+            popover_bg: "#2c313c",
+            accent_bg: "#8caaee",
+            accent_fg: "#1a1e26",
+            bubble_out: "#3a4d70",
+            bubble_out_fg: "#eef3ff",
+            bubble_in: "#333845",
+            bubble_in_fg: "#e4e8f0",
+            input_bg: "#313643",
+            border: "rgba(140, 170, 238, 0.22)",
+        },
+        "claude" => ThemePalette {
+            window_bg: "#191715",
+            view_bg: "#1e1b18",
+            header_bg: "#24201c",
+            card_bg: "#2d2823",
+            popover_bg: "#24201c",
+            accent_bg: "#d97757",
+            accent_fg: "#ffffff",
+            bubble_out: "#6e3826",
+            bubble_out_fg: "#fff5f0",
+            bubble_in: "#2b2621",
+            bubble_in_fg: "#f0e8e0",
+            input_bg: "#26221e",
+            border: "rgba(217, 119, 87, 0.24)",
+        },
+        "midnight" => ThemePalette {
+            window_bg: "#0b101b",
+            view_bg: "#0f1626",
+            header_bg: "#131c30",
+            card_bg: "#1a2640",
+            popover_bg: "#131c30",
+            accent_bg: "#91b2e9",
+            accent_fg: "#0b101b",
+            bubble_out: "#263b63",
+            bubble_out_fg: "#eef4ff",
+            bubble_in: "#182338",
+            bubble_in_fg: "#dce6f7",
+            input_bg: "#151f33",
+            border: "rgba(145, 178, 233, 0.22)",
+        },
+        "jade" => ThemePalette {
+            window_bg: "#09120f",
+            view_bg: "#0c1814",
+            header_bg: "#10201b",
+            card_bg: "#162b24",
+            popover_bg: "#10201b",
+            accent_bg: "#34d399",
+            accent_fg: "#052e22",
+            bubble_out: "#0d5943",
+            bubble_out_fg: "#ecfdf5",
+            bubble_in: "#142720",
+            bubble_in_fg: "#d1fae5",
+            input_bg: "#11221c",
+            border: "rgba(52, 211, 153, 0.22)",
+        },
+        "pure-black" => ThemePalette {
+            window_bg: "#000000",
+            view_bg: "#000000",
+            header_bg: "#050505",
+            card_bg: "#111111",
+            popover_bg: "#0a0a0a",
+            accent_bg: "#ffffff",
+            accent_fg: "#000000",
+            bubble_out: "#1f1f1f",
+            bubble_out_fg: "#ffffff",
+            bubble_in: "#121212",
+            bubble_in_fg: "#e5e5e5",
+            input_bg: "#0e0e0e",
+            border: "rgba(255, 255, 255, 0.14)",
+        },
         "zinc" => ThemePalette {
             window_bg: "#09090b",
             view_bg: "#0c0c0f",
