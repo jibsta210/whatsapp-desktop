@@ -163,14 +163,18 @@ async fn handle_update_events(
 
     let timestamp = SystemTime::now();
     match updates.event {
-        Some(update_events::Event::MessageEvent(evt)) => {
+        Some(update_events::Event::MessageEvent(mut evt)) => {
+            for m in &mut evt.data {
+                crate::session::normalize_message(m);
+            }
             client.emit(Event::Messages {
                 timestamp,
                 messages: evt.data,
             });
         }
         Some(update_events::Event::ConversationEvent(evt)) => {
-            for conv in evt.data {
+            for mut conv in evt.data {
+                crate::session::normalize_conversation(&mut conv);
                 client.emit(Event::ConversationUpdate { conversation: conv });
             }
         }

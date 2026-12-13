@@ -937,6 +937,73 @@ pub async fn list_top_contacts(
     crate::gmproto::client::ListTopContactsResponse::decode(&*resp.decrypted).map_err(Error::from)
 }
 
+/// Populate `conversation_id` / `latest_message_id` from newer Google Messages
+/// nested ID fields (`some_kind_of_group_id`, `latest_message_anoher_id`) when
+/// the legacy tag-1 / tag-17 string fields arrive empty.
+pub(crate) fn normalize_conversation(c: &mut crate::gmproto::conversations::Conversation) {
+    if c.conversation_id.is_empty()
+        && let Some(g) = &c.some_kind_of_group_id
+    {
+        if !g.conversation_id.is_empty() {
+            c.conversation_id = g.conversation_id.clone();
+        } else if let Some(n) = &g.nested_id
+            && !n.id.is_empty()
+        {
+            c.conversation_id = n.id.clone();
+        }
+    }
+    if c.latest_message_id.is_empty()
+        && let Some(a) = &c.latest_message_anoher_id
+    {
+        if !a.message_id.is_empty() {
+            c.latest_message_id = a.message_id.clone();
+        } else if !a.another_id.is_empty() {
+            c.latest_message_id = a.another_id.clone();
+        }
+    }
+    if c.conversation_id.is_empty() {
+        log::warn!(
+            "gmessages: Conversation still has empty conversation_id after normalization (name={:?} group_id={:?})",
+            c.name,
+            c.some_kind_of_group_id
+        );
+    }
+}
+
+/// Populate `conversation_id` / `message_id` from newer Google Messages nested
+/// ID fields (`some_kind_of_group_id`, `another_message_id`) when legacy fields
+/// arrive empty.
+pub(crate) fn normalize_message(m: &mut crate::gmproto::conversations::Message) {
+    if m.conversation_id.is_empty()
+        && let Some(g) = &m.some_kind_of_group_id
+    {
+        if !g.conversation_id.is_empty() {
+            m.conversation_id = g.conversation_id.clone();
+        } else if let Some(n) = &g.nested_id
+            && !n.id.is_empty()
+        {
+            m.conversation_id = n.id.clone();
+        }
+    }
+    if m.message_id.is_empty()
+        && let Some(a) = &m.another_message_id
+    {
+        if !a.message_id.is_empty() {
+            m.message_id = a.message_id.clone();
+        } else if !a.another_id.is_empty() {
+            m.message_id = a.another_id.clone();
+        }
+    }
+    if m.conversation_id.is_empty() {
+        log::warn!(
+            "gmessages: Message still has empty conversation_id after normalization (msg_id={:?} group_id={:?} another_id={:?})",
+            m.message_id,
+            m.some_kind_of_group_id,
+            m.another_message_id
+        );
+    }
+}
+
 /// List the N most recent conversations.
 pub async fn list_conversations(
     client: &Client,
@@ -955,7 +1022,12 @@ pub async fn list_conversations(
     )
     .await?
     .ok_or_else(|| Error::Protocol("list_conversations: no response".into()))?;
-    crate::gmproto::client::ListConversationsResponse::decode(&*resp.decrypted).map_err(Error::from)
+    let mut decoded = crate::gmproto::client::ListConversationsResponse::decode(&*resp.decrypted)
+        .map_err(Error::from)?;
+    for c in &mut decoded.conversations {
+        normalize_conversation(c);
+    }
+    Ok(decoded)
 }
 
 /// Mark a message as read. Fire-and-forget.
@@ -1047,7 +1119,14 @@ pub async fn fetch_messages(
     let resp = send_rpc::<ListMessagesRequest>(client, ActionType::ListMessages, Some(&req), true)
         .await?
         .ok_or_else(|| Error::Protocol("fetch_messages: no response".into()))?;
-    ListMessagesResponse::decode(&*resp.decrypted).map_err(Error::from)
+    let mut decoded = ListMessagesResponse::decode(&*resp.decrypted).map_err(Error::from)?;
+    for m in &mut decoded.messages {
+        normalize_message(m);
+        if m.conversation_id.is_empty() && !conversation_id.is_empty() {
+            m.conversation_id = conversation_id.to_string();
+        }
+    }
+    Ok(decoded)
 }
 
 /// Ping the phone. Waits for the response.

@@ -537,6 +537,7 @@ fn build_phone_to_wa_index() -> std::collections::HashMap<String, String> {
 fn redirect_chat_id(event: &mut WaEvent, merge_map: &std::collections::HashMap<String, String>) {
     let map_id = |id: &mut String| {
         if let Some(conv_id) = id.strip_prefix(CHAT_PREFIX)
+            && !conv_id.is_empty()
             && let Some(target) = merge_map.get(conv_id)
         {
             *id = target.clone();
@@ -1116,8 +1117,21 @@ async fn run(
                 {
                     let mut mm = merge_map.lock().await;
                     let global = crate::contacts::global();
+                    // Purge any previously poisoned empty `"gm:"` link from the
+                    // global directory so it can never cross-route chats again.
+                    let purged = global.clear_chat_id("gmessages", CHAT_PREFIX);
+                    if purged > 0 {
+                        log::warn!("gmessages: purged {purged} poisoned empty gm: link(s) from contact directory");
+                    }
                     for (summary, conv) in summaries.iter().zip(resp.conversations.iter()) {
                         let conv_id = &conv.conversation_id;
+                        if conv_id.is_empty() {
+                            log::warn!(
+                                "gmessages: refusing to merge conversation with empty conversation_id (name={:?})",
+                                summary.name
+                            );
+                            continue;
+                        }
                         // A GROUP SMS thread has no single counterpart, so it must
                         // never be merged: picking its first participant would fold
                         // the whole group into that person's 1:1 WhatsApp chat.
@@ -3555,6 +3569,14 @@ fn gm_message_is_from_me(m: &GmMessage) -> bool {
 /// Convert one gmessages `Message` to a desktop `IncomingMessage`.
 /// Returns `None` for messages with no displayable content.
 fn message_to_incoming(m: &GmMessage) -> Option<IncomingMessage> {
+    if m.conversation_id.is_empty() {
+        log::warn!(
+            "gmessages: dropping message with empty conversation_id (msg_id={:?} participant={:?}) to prevent cross-chat leak",
+            m.message_id,
+            m.participant_id
+        );
+        return None;
+    }
     let mut text: Option<String> = None;
     let mut media: Option<MediaType> = None;
     let mut media_filename: Option<String> = None;
