@@ -477,13 +477,56 @@ box.composer-launch {
     animation: composer-recoil 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Shimmer while Parakeet is transcribing before handing off to the bubble */
-@keyframes voice-transcribing-shimmer {
-    0%, 100% { opacity: 1.0;  transform: scale(1.0); }
-    50%      { opacity: 0.82; transform: scale(0.99); }
+/* ── Runway / Claude-style luminous sweeping shimmer ───────────────── */
+@keyframes shimmer-sweep {
+    0%   { background-position: 200% 0%; }
+    100% { background-position: -200% 0%; }
+}
+@keyframes shimmer-text-pulse {
+    0%, 100% { opacity: 0.65; }
+    50%      { opacity: 1.0; }
+}
+.shimmer-text {
+    animation: shimmer-text-pulse 1.3s ease-in-out infinite;
 }
 box.voice-dictation-bar.voice-bar-transcribing {
-    animation: voice-transcribing-shimmer 0.7s ease-in-out infinite;
+    background-image: linear-gradient(
+        110deg,
+        transparent 25%,
+        rgba(255, 255, 255, 0.28) 50%,
+        transparent 75%
+    );
+    background-size: 250% 100%;
+    animation: shimmer-sweep 1.35s linear infinite;
+}
+box.pilafy box.message-bubble-out {
+    background-image: linear-gradient(
+        110deg,
+        transparent 25%,
+        rgba(255, 255, 255, 0.22) 50%,
+        transparent 75%
+    );
+    background-size: 250% 100%;
+    animation: shimmer-sweep 1.25s linear infinite;
+}
+
+/* Live-fresh one-shot sheen whenever a sidebar row or message bubble updates
+ * (new incoming/outgoing message, edit, or reaction). */
+@keyframes live-fresh-sheen {
+    0%   { background-position: 200% 0%; }
+    100% { background-position: -200% 0%; }
+}
+row.live-fresh-shimmer,
+box.live-fresh-shimmer box.message-bubble-in,
+box.live-fresh-shimmer box.message-bubble-out {
+    background-image: linear-gradient(
+        110deg,
+        transparent 22%,
+        rgba(255, 255, 255, 0.20) 50%,
+        transparent 78%
+    );
+    background-size: 260% 100%;
+    animation: live-fresh-sheen 1.25s cubic-bezier(0.22, 1, 0.36, 1) 1;
 }
 /* System / centered bubbles — gentle bouncy pop up */
 @keyframes bubble-fade-in {
@@ -626,9 +669,13 @@ impl WhatsAppApp {
                 gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
 
-            // Apply saved theme on startup (zoom is applied pre-GTK in main.rs)
+            // Apply saved theme & Paseo color palette on startup (zoom is applied pre-GTK in main.rs)
             let startup_settings = crate::ui::settings::AppSettings::load();
             crate::ui::settings::apply_theme(&startup_settings.theme);
+            crate::ui::settings::apply_color_theme(
+                &startup_settings.color_theme,
+                &startup_settings.theme,
+            );
 
             // GTK → Tokio: command channel
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<WaCommand>();

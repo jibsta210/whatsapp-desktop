@@ -611,8 +611,24 @@ impl ChatListPanel {
         } else {
             false
         };
+        let content_changed = previous.as_ref().is_some_and(|old| {
+            old.last_message != chat.last_message
+                || old.timestamp != chat.timestamp
+                || old.unread_count != chat.unread_count
+        });
         if let Some(row) = self.inner.rows.borrow().get(&chat.id) {
             apply_materialized_summary(row, chat);
+            if content_changed {
+                let gtk_row = row.gtk_row.clone();
+                gtk_row.remove_css_class("live-fresh-shimmer");
+                gtk_row.add_css_class("live-fresh-shimmer");
+                glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(1350),
+                    move || {
+                        gtk_row.remove_css_class("live-fresh-shimmer");
+                    },
+                );
+            }
         }
         // Avoid redundant double sort/filter invalidations when reconcile
         // already triggered them.

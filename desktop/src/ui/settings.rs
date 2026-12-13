@@ -48,6 +48,9 @@ pub struct AppSettings {
     /// Theme: "dark", "light", or "system"
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Paseo-style color theme palette (e.g. "zinc", "slate", "default", "blue", ...)
+    #[serde(default = "default_color_theme")]
+    pub color_theme: String,
     /// UI zoom level: 0.0 = auto-detect, otherwise 0.75 – 3.0
     #[serde(default)]
     pub zoom_level: f64,
@@ -81,6 +84,10 @@ fn default_theme() -> String {
     "dark".to_string()
 }
 
+fn default_color_theme() -> String {
+    "zinc".to_string()
+}
+
 fn default_update_channel() -> String {
     "stable".to_string()
 }
@@ -102,6 +109,7 @@ impl Default for AppSettings {
             deepseek_api_key: String::new(),
             ai_model: "gemini".to_string(),
             theme: "dark".to_string(),
+            color_theme: "zinc".to_string(),
             zoom_level: 0.0, // 0.0 = auto-detect
             sidebar_width: None,
             close_to_tray: true,
@@ -421,9 +429,35 @@ pub fn show_settings_window(
             _ => "system",
         };
         sh.update(|s| s.theme = theme.to_string());
+        let color = sh.get().color_theme.clone();
         apply_theme(theme);
+        apply_color_theme(&color, theme);
     });
     appear_group.add(&theme_row);
+
+    // Paseo-style Color Theme palette selector (live-applied, no restart)
+    let color_row = adw::ComboRow::new();
+    color_row.set_title("Color Theme");
+    color_row.set_subtitle("Paseo-inspired color palettes (applies instantly)");
+    let color_labels: Vec<&str> = COLOR_THEMES.iter().map(|(_, label)| *label).collect();
+    let color_model = gtk4::StringList::new(&color_labels);
+    color_row.set_model(Some(&color_model));
+    let current_color = settings.get().color_theme.clone();
+    let color_idx = COLOR_THEMES
+        .iter()
+        .position(|(id, _)| *id == current_color.as_str())
+        .unwrap_or(0) as u32;
+    color_row.set_selected(color_idx);
+    let sh_color = settings.clone();
+    color_row.connect_selected_notify(move |row| {
+        let idx = row.selected() as usize;
+        if let Some((id, _)) = COLOR_THEMES.get(idx) {
+            let mode = sh_color.get().theme.clone();
+            sh_color.update(|s| s.color_theme = (*id).to_string());
+            apply_color_theme(id, &mode);
+        }
+    });
+    appear_group.add(&color_row);
     appear_page.add(&appear_group);
 
     // ── Zoom / Scale ──
@@ -1034,6 +1068,392 @@ fn render_qr_widget(url: &str, size: i32) -> gtk4::DrawingArea {
         let _ = cr.fill();
     });
     area
+}
+
+/// All available Paseo-inspired color themes: (id, display_name).
+pub const COLOR_THEMES: &[(&str, &str)] = &[
+    ("zinc", "Zinc"),
+    ("slate", "Slate"),
+    ("neutral", "Neutral"),
+    ("stone", "Stone"),
+    ("default", "WhatsApp Green"),
+    ("blue", "Blue"),
+    ("indigo", "Indigo"),
+    ("violet", "Violet"),
+    ("rose", "Rose"),
+    ("amber", "Amber"),
+    ("emerald", "Emerald"),
+    ("catppuccin", "Catppuccin Mocha"),
+    ("tokyo-night", "Tokyo Night"),
+    ("nord", "Nord"),
+    ("dracula", "Dracula"),
+    ("gruvbox", "Gruvbox"),
+];
+
+struct ThemePalette {
+    window_bg: &'static str,
+    view_bg: &'static str,
+    header_bg: &'static str,
+    card_bg: &'static str,
+    popover_bg: &'static str,
+    accent_bg: &'static str,
+    accent_fg: &'static str,
+    bubble_out: &'static str,
+    bubble_out_fg: &'static str,
+    bubble_in: &'static str,
+    bubble_in_fg: &'static str,
+    input_bg: &'static str,
+    border: &'static str,
+}
+
+fn palette_for(id: &str, dark: bool) -> Option<ThemePalette> {
+    if id == "default" {
+        return None;
+    }
+    if !dark {
+        let (accent_bg, accent_fg, bubble_out, bubble_out_fg) = match id {
+            "zinc" => ("#18181b", "#fafafa", "#27272a", "#fafafa"),
+            "slate" => ("#0f172a", "#f8fafc", "#1e293b", "#f8fafc"),
+            "neutral" => ("#171717", "#fafafa", "#262626", "#fafafa"),
+            "stone" => ("#1c1917", "#fafaf9", "#292524", "#fafaf9"),
+            "blue" => ("#2563eb", "#ffffff", "#2563eb", "#ffffff"),
+            "indigo" => ("#4f46e5", "#ffffff", "#4f46e5", "#ffffff"),
+            "violet" => ("#7c3aed", "#ffffff", "#7c3aed", "#ffffff"),
+            "rose" => ("#e11d48", "#ffffff", "#e11d48", "#ffffff"),
+            "amber" => ("#d97706", "#ffffff", "#d97706", "#ffffff"),
+            "emerald" => ("#059669", "#ffffff", "#059669", "#ffffff"),
+            "catppuccin" => ("#8839ef", "#ffffff", "#8839ef", "#ffffff"),
+            "tokyo-night" => ("#3d59a1", "#ffffff", "#3d59a1", "#ffffff"),
+            "nord" => ("#5e81ac", "#ffffff", "#5e81ac", "#ffffff"),
+            "dracula" => ("#7c3aed", "#ffffff", "#7c3aed", "#ffffff"),
+            "gruvbox" => ("#b57614", "#ffffff", "#b57614", "#ffffff"),
+            _ => return None,
+        };
+        return Some(ThemePalette {
+            window_bg: "#ffffff",
+            view_bg: "#fafafa",
+            header_bg: "#f4f4f5",
+            card_bg: "#f4f4f5",
+            popover_bg: "#ffffff",
+            accent_bg,
+            accent_fg,
+            bubble_out,
+            bubble_out_fg,
+            bubble_in: "#f4f4f5",
+            bubble_in_fg: "#18181b",
+            input_bg: "rgba(24, 24, 27, 0.05)",
+            border: "rgba(24, 24, 27, 0.12)",
+        });
+    }
+
+    let p = match id {
+        "zinc" => ThemePalette {
+            window_bg: "#09090b",
+            view_bg: "#0c0c0f",
+            header_bg: "#111114",
+            card_bg: "#18181b",
+            popover_bg: "#18181b",
+            accent_bg: "#e4e4e7",
+            accent_fg: "#09090b",
+            bubble_out: "#27272a",
+            bubble_out_fg: "#fafafa",
+            bubble_in: "#18181b",
+            bubble_in_fg: "#e4e4e7",
+            input_bg: "#18181b",
+            border: "rgba(255, 255, 255, 0.11)",
+        },
+        "slate" => ThemePalette {
+            window_bg: "#020617",
+            view_bg: "#080f1e",
+            header_bg: "#0f172a",
+            card_bg: "#1e293b",
+            popover_bg: "#0f172a",
+            accent_bg: "#cbd5e1",
+            accent_fg: "#0f172a",
+            bubble_out: "#1e293b",
+            bubble_out_fg: "#f8fafc",
+            bubble_in: "#0f172a",
+            bubble_in_fg: "#e2e8f0",
+            input_bg: "#0f172a",
+            border: "rgba(148, 163, 184, 0.16)",
+        },
+        "neutral" => ThemePalette {
+            window_bg: "#0a0a0a",
+            view_bg: "#0e0e0e",
+            header_bg: "#141414",
+            card_bg: "#1c1c1c",
+            popover_bg: "#171717",
+            accent_bg: "#e5e5e5",
+            accent_fg: "#0a0a0a",
+            bubble_out: "#262626",
+            bubble_out_fg: "#fafafa",
+            bubble_in: "#171717",
+            bubble_in_fg: "#e5e5e5",
+            input_bg: "#171717",
+            border: "rgba(255, 255, 255, 0.10)",
+        },
+        "stone" => ThemePalette {
+            window_bg: "#0c0a09",
+            view_bg: "#110f0d",
+            header_bg: "#171412",
+            card_bg: "#1c1917",
+            popover_bg: "#1c1917",
+            accent_bg: "#e7e5e4",
+            accent_fg: "#1c1917",
+            bubble_out: "#292524",
+            bubble_out_fg: "#fafaf9",
+            bubble_in: "#1c1917",
+            bubble_in_fg: "#e7e5e4",
+            input_bg: "#1c1917",
+            border: "rgba(231, 229, 228, 0.11)",
+        },
+        "blue" => ThemePalette {
+            window_bg: "#090d16",
+            view_bg: "#0b1120",
+            header_bg: "#0f172a",
+            card_bg: "#172033",
+            popover_bg: "#111827",
+            accent_bg: "#3b82f6",
+            accent_fg: "#ffffff",
+            bubble_out: "#1d4ed8",
+            bubble_out_fg: "#ffffff",
+            bubble_in: "#172033",
+            bubble_in_fg: "#e2e8f0",
+            input_bg: "#111827",
+            border: "rgba(59, 130, 246, 0.22)",
+        },
+        "indigo" => ThemePalette {
+            window_bg: "#0b0b18",
+            view_bg: "#0f1021",
+            header_bg: "#14152b",
+            card_bg: "#1c1e3a",
+            popover_bg: "#161730",
+            accent_bg: "#6366f1",
+            accent_fg: "#ffffff",
+            bubble_out: "#4338ca",
+            bubble_out_fg: "#ffffff",
+            bubble_in: "#1c1e3a",
+            bubble_in_fg: "#e0e7ff",
+            input_bg: "#161730",
+            border: "rgba(99, 102, 241, 0.24)",
+        },
+        "violet" => ThemePalette {
+            window_bg: "#0d0914",
+            view_bg: "#120c1c",
+            header_bg: "#181026",
+            card_bg: "#211634",
+            popover_bg: "#1a112a",
+            accent_bg: "#8b5cf6",
+            accent_fg: "#ffffff",
+            bubble_out: "#6d28d9",
+            bubble_out_fg: "#ffffff",
+            bubble_in: "#211634",
+            bubble_in_fg: "#ede9fe",
+            input_bg: "#1a112a",
+            border: "rgba(139, 92, 246, 0.24)",
+        },
+        "rose" => ThemePalette {
+            window_bg: "#12090d",
+            view_bg: "#170c11",
+            header_bg: "#1f1017",
+            card_bg: "#29151f",
+            popover_bg: "#201118",
+            accent_bg: "#f43f5e",
+            accent_fg: "#ffffff",
+            bubble_out: "#be123c",
+            bubble_out_fg: "#ffffff",
+            bubble_in: "#29151f",
+            bubble_in_fg: "#ffe4e6",
+            input_bg: "#201118",
+            border: "rgba(244, 63, 94, 0.22)",
+        },
+        "amber" => ThemePalette {
+            window_bg: "#110d08",
+            view_bg: "#16110a",
+            header_bg: "#1d170e",
+            card_bg: "#261e12",
+            popover_bg: "#1e170e",
+            accent_bg: "#f59e0b",
+            accent_fg: "#110d08",
+            bubble_out: "#92400e",
+            bubble_out_fg: "#fef3c7",
+            bubble_in: "#261e12",
+            bubble_in_fg: "#fde68a",
+            input_bg: "#1e170e",
+            border: "rgba(245, 158, 11, 0.22)",
+        },
+        "emerald" => ThemePalette {
+            window_bg: "#07110d",
+            view_bg: "#091611",
+            header_bg: "#0d1f18",
+            card_bg: "#122a21",
+            popover_bg: "#0e221a",
+            accent_bg: "#10b981",
+            accent_fg: "#042f2e",
+            bubble_out: "#065f46",
+            bubble_out_fg: "#ecfdf5",
+            bubble_in: "#122a21",
+            bubble_in_fg: "#d1fae5",
+            input_bg: "#0e221a",
+            border: "rgba(16, 185, 129, 0.22)",
+        },
+        "catppuccin" => ThemePalette {
+            window_bg: "#11111b",
+            view_bg: "#181825",
+            header_bg: "#1e1e2e",
+            card_bg: "#242437",
+            popover_bg: "#1e1e2e",
+            accent_bg: "#cba6f7",
+            accent_fg: "#11111b",
+            bubble_out: "#313244",
+            bubble_out_fg: "#cdd6f4",
+            bubble_in: "#242437",
+            bubble_in_fg: "#cdd6f4",
+            input_bg: "#1e1e2e",
+            border: "rgba(203, 166, 247, 0.18)",
+        },
+        "tokyo-night" => ThemePalette {
+            window_bg: "#16161e",
+            view_bg: "#1a1b26",
+            header_bg: "#1f2335",
+            card_bg: "#24283b",
+            popover_bg: "#1f2335",
+            accent_bg: "#7aa2f7",
+            accent_fg: "#16161e",
+            bubble_out: "#2e3c64",
+            bubble_out_fg: "#c0caf5",
+            bubble_in: "#24283b",
+            bubble_in_fg: "#c0caf5",
+            input_bg: "#1f2335",
+            border: "rgba(122, 162, 247, 0.20)",
+        },
+        "nord" => ThemePalette {
+            window_bg: "#242933",
+            view_bg: "#2e3440",
+            header_bg: "#2e3440",
+            card_bg: "#3b4252",
+            popover_bg: "#3b4252",
+            accent_bg: "#88c0d0",
+            accent_fg: "#242933",
+            bubble_out: "#4c566a",
+            bubble_out_fg: "#eceff4",
+            bubble_in: "#3b4252",
+            bubble_in_fg: "#e5e9f0",
+            input_bg: "#3b4252",
+            border: "rgba(136, 192, 208, 0.18)",
+        },
+        "dracula" => ThemePalette {
+            window_bg: "#1e1f29",
+            view_bg: "#282a36",
+            header_bg: "#21222c",
+            card_bg: "#343746",
+            popover_bg: "#282a36",
+            accent_bg: "#bd93f9",
+            accent_fg: "#1e1f29",
+            bubble_out: "#44475a",
+            bubble_out_fg: "#f8f8f2",
+            bubble_in: "#343746",
+            bubble_in_fg: "#f8f8f2",
+            input_bg: "#21222c",
+            border: "rgba(189, 147, 249, 0.22)",
+        },
+        "gruvbox" => ThemePalette {
+            window_bg: "#1d2021",
+            view_bg: "#282828",
+            header_bg: "#242424",
+            card_bg: "#32302f",
+            popover_bg: "#282828",
+            accent_bg: "#fabd2f",
+            accent_fg: "#1d2021",
+            bubble_out: "#504945",
+            bubble_out_fg: "#ebdbb2",
+            bubble_in: "#32302f",
+            bubble_in_fg: "#ebdbb2",
+            input_bg: "#32302f",
+            border: "rgba(250, 189, 47, 0.20)",
+        },
+        _ => return None,
+    };
+    Some(p)
+}
+
+/// Apply the selected Paseo color theme palette via a live GTK4 CssProvider.
+pub fn apply_color_theme(color_theme: &str, mode: &str) {
+    thread_local! {
+        static THEME_PROVIDER: std::cell::RefCell<Option<gtk4::CssProvider>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let Some(display) = gtk4::gdk::Display::default() else {
+        return;
+    };
+    let dark = match mode {
+        "light" => false,
+        "dark" => true,
+        _ => adw::StyleManager::default().is_dark(),
+    };
+
+    let css = if let Some(p) = palette_for(color_theme, dark) {
+        format!(
+            "
+@define-color window_bg_color {window_bg};
+@define-color view_bg_color {view_bg};
+@define-color headerbar_bg_color {header_bg};
+@define-color sidebar_bg_color {header_bg};
+@define-color card_bg_color {card_bg};
+@define-color popover_bg_color {popover_bg};
+@define-color dialog_bg_color {popover_bg};
+@define-color accent_bg_color {accent_bg};
+@define-color accent_color {accent_bg};
+@define-color accent_fg_color {accent_fg};
+
+box.message-bubble-out {{
+    background-color: {bubble_out};
+    color: {bubble_out_fg};
+}}
+box.message-bubble-in {{
+    background-color: {bubble_in};
+    color: {bubble_in_fg};
+}}
+box.message-input-frame {{
+    background-color: {input_bg};
+    border-color: {border};
+}}
+box.icon-rail {{
+    background-color: {window_bg};
+    border-right: 1px solid {border};
+}}
+",
+            window_bg = p.window_bg,
+            view_bg = p.view_bg,
+            header_bg = p.header_bg,
+            card_bg = p.card_bg,
+            popover_bg = p.popover_bg,
+            accent_bg = p.accent_bg,
+            accent_fg = p.accent_fg,
+            bubble_out = p.bubble_out,
+            bubble_out_fg = p.bubble_out_fg,
+            bubble_in = p.bubble_in,
+            bubble_in_fg = p.bubble_in_fg,
+            input_bg = p.input_bg,
+            border = p.border,
+        )
+    } else {
+        String::new()
+    };
+
+    THEME_PROVIDER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let provider = slot.get_or_insert_with(|| {
+            let p = gtk4::CssProvider::new();
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &p,
+                gtk4::STYLE_PROVIDER_PRIORITY_USER + 1,
+            );
+            p
+        });
+        provider.load_from_string(&css);
+    });
 }
 
 /// Apply the selected theme via libadwaita's StyleManager.

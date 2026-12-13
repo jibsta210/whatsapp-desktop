@@ -2038,6 +2038,7 @@ impl ChatViewPanel {
                     };
 
                     dict_timer_label.set_text("Transcribing…");
+                    dict_timer_label.add_css_class("shimmer-text");
                     dictation_bar.add_css_class("voice-bar-transcribing");
                     dict_edit_btn.set_sensitive(false);
                     dict_send_btn.set_sensitive(false);
@@ -2045,6 +2046,7 @@ impl ChatViewPanel {
 
                     let input_frame_c = input_frame.clone();
                     let dictation_bar_c = dictation_bar.clone();
+                    let timer_lbl_c = dict_timer_label.clone();
                     let edit_c = dict_edit_btn.clone();
                     let send_c = dict_send_btn.clone();
                     let cancel_c = dict_cancel_btn.clone();
@@ -2054,6 +2056,7 @@ impl ChatViewPanel {
                         edit_c.set_sensitive(true);
                         send_c.set_sensitive(true);
                         cancel_c.set_sensitive(true);
+                        timer_lbl_c.remove_css_class("shimmer-text");
                         dictation_bar_c.remove_css_class("voice-bar-transcribing");
                         dictation_bar_c.set_visible(false);
                         input_frame_c.set_visible(true);
@@ -5768,9 +5771,14 @@ impl ChatViewPanel {
                 "bubble-enter"
             };
             bubble.widget().add_css_class(cls);
+            bubble.widget().add_css_class("live-fresh-shimmer");
             let bubble_w = bubble.widget().clone();
             glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
                 bubble_w.remove_css_class(cls);
+            });
+            let bubble_shimmer = bubble.widget().clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(1350), move || {
+                bubble_shimmer.remove_css_class("live-fresh-shimmer");
             });
         }
 
@@ -5940,6 +5948,12 @@ impl ChatViewPanel {
         let bubbles = self.inner.bubbles.borrow();
         if let Some(bubble) = bubbles.get(msg_id) {
             bubble.update_text(new_text, is_edited);
+            let w = bubble.widget().clone();
+            w.remove_css_class("live-fresh-shimmer");
+            w.add_css_class("live-fresh-shimmer");
+            glib::timeout_add_local_once(std::time::Duration::from_millis(1350), move || {
+                w.remove_css_class("live-fresh-shimmer");
+            });
         }
         // Update search index
         self.inner
@@ -6026,6 +6040,12 @@ impl ChatViewPanel {
         // emoji, no duplicate rows, and an empty set clears it (removal).
         if let Some(bubble) = self.inner.bubbles.borrow().get(msg_id) {
             bubble.rebuild_reactions(reactions);
+            let w = bubble.widget().clone();
+            w.remove_css_class("live-fresh-shimmer");
+            w.add_css_class("live-fresh-shimmer");
+            glib::timeout_add_local_once(std::time::Duration::from_millis(1350), move || {
+                w.remove_css_class("live-fresh-shimmer");
+            });
         }
     }
 
