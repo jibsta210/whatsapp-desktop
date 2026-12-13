@@ -19,13 +19,16 @@ use sherpa_rs::transducer::{TransducerConfig, TransducerRecognizer};
 
 const SAMPLE_RATE: u32 = 16_000;
 
-struct TranscribeJob {
-    child: Option<Child>,
-    pcm_path: PathBuf,
-    reply_tx: async_channel::Sender<Result<String, String>>,
+enum WorkerMsg {
+    Preload,
+    Transcribe {
+        child: Option<Child>,
+        pcm_path: PathBuf,
+        reply_tx: async_channel::Sender<Result<String, String>>,
+    },
 }
 
-static WORKER_TX: OnceLock<mpsc::Sender<TranscribeJob>> = OnceLock::new();
+static WORKER_TX: OnceLock<mpsc::Sender<WorkerMsg>> = OnceLock::new();
 
 /// Locate the Parakeet TDT 0.6B v2 int8 model directory.
 pub fn find_model_dir() -> Option<PathBuf> {
@@ -52,14 +55,22 @@ fn is_valid_model_dir(dir: &Path) -> bool {
         && dir.join("tokens.txt").is_file()
 }
 
-fn worker_tx() -> &'static mpsc::Sender<TranscribeJob> {
+fn worker_tx() -> &'static mpsc::Sender<WorkerMsg> {
     WORKER_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<TranscribeJob>();
+        let (tx, rx) = mpsc::channel::<WorkerMsg>();
         let _ = std::thread::Builder::new()
             .name("voice-dictation".into())
             .spawn(move || worker_loop(rx));
         tx
     })
+}
+
+/// Pre-warm the Parakeet ONNX model in the background so the very first
+/// dictation transcribes in ~250–400ms instead of waiting ~7s for cold load.
+pub fn preload() {
+    if find_model_dir().is_some() {
+        let _ = worker_tx().send(WorkerMsg::Preload);
+    }
 }
 
 fn load_recognizer() -> Result<TransducerRecognizer, String> {
@@ -69,8 +80,8 @@ fn load_recognizer() -> Result<TransducerRecognizer, String> {
     })?;
 
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 6) as i32)
-        .unwrap_or(4);
+        .map(|n| (n.get() / 2).clamp(4, 8) as i32)
+        .unwrap_or(6);
 
     log::info!(
         "voice-dictation: loading Parakeet TDT 0.6B v2 from {} ({threads} threads)",
@@ -98,54 +109,72 @@ fn load_recognizer() -> Result<TransducerRecognizer, String> {
     Ok(rec)
 }
 
-fn worker_loop(rx: mpsc::Receiver<TranscribeJob>) {
+fn worker_loop(rx: mpsc::Receiver<WorkerMsg>) {
     let mut recognizer: Option<TransducerRecognizer> = None;
 
-    while let Ok(mut job) = rx.recv() {
-        // Stop ffmpeg cleanly off the GTK main thread so the UI never freezes.
-        if let Some(mut child) = job.child.take() {
-            unsafe {
-                libc::kill(child.id() as i32, libc::SIGINT);
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            WorkerMsg::Preload => {
+                if recognizer.is_none() {
+                    match load_recognizer() {
+                        Ok(rec) => recognizer = Some(rec),
+                        Err(e) => log::warn!("voice-dictation preload failed: {e}"),
+                    }
+                }
             }
-            let _ = child.wait();
+            WorkerMsg::Transcribe {
+                mut child,
+                pcm_path,
+                reply_tx,
+            } => {
+                // Stop ffmpeg cleanly off the GTK main thread so the UI never freezes.
+                if let Some(mut c) = child.take() {
+                    unsafe {
+                        libc::kill(c.id() as i32, libc::SIGINT);
+                    }
+                    let _ = c.wait();
+                }
+
+                let result = (|| -> Result<String, String> {
+                    let bytes = std::fs::read(&pcm_path)
+                        .map_err(|e| format!("Failed to read recorded audio: {e}"))?;
+                    let _ = std::fs::remove_file(&pcm_path);
+
+                    // At least ~150ms of 16kHz s16le audio (4800 bytes)
+                    if bytes.len() < 4800 {
+                        return Ok(String::new());
+                    }
+
+                    let samples: Vec<f32> = bytes
+                        .chunks_exact(2)
+                        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                        .collect();
+
+                    if recognizer.is_none() {
+                        recognizer = Some(load_recognizer()?);
+                    }
+                    let rec = recognizer.as_mut().expect("recognizer just initialized");
+                    let started = std::time::Instant::now();
+                    let text = rec.transcribe(SAMPLE_RATE, &samples).trim().to_string();
+                    log::info!(
+                        "voice-dictation: transcribed {:.1}s audio in {:.0}ms → {:?}",
+                        samples.len() as f32 / SAMPLE_RATE as f32,
+                        started.elapsed().as_millis(),
+                        text
+                    );
+                    Ok(text)
+                })();
+
+                let _ = reply_tx.send_blocking(result);
+            }
         }
-
-        let result = (|| -> Result<String, String> {
-            let bytes = std::fs::read(&job.pcm_path)
-                .map_err(|e| format!("Failed to read recorded audio: {e}"))?;
-            let _ = std::fs::remove_file(&job.pcm_path);
-
-            // At least ~150ms of 16kHz s16le audio (4800 bytes)
-            if bytes.len() < 4800 {
-                return Ok(String::new());
-            }
-
-            let samples: Vec<f32> = bytes
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-                .collect();
-
-            if recognizer.is_none() {
-                recognizer = Some(load_recognizer()?);
-            }
-            let rec = recognizer.as_mut().expect("recognizer just initialized");
-            let started = std::time::Instant::now();
-            let text = rec.transcribe(SAMPLE_RATE, &samples).trim().to_string();
-            log::info!(
-                "voice-dictation: transcribed {:.1}s audio in {:.0}ms → {:?}",
-                samples.len() as f32 / SAMPLE_RATE as f32,
-                started.elapsed().as_millis(),
-                text
-            );
-            Ok(text)
-        })();
-
-        let _ = job.reply_tx.send_blocking(result);
     }
 }
 
 /// Start capturing 16 kHz mono s16le PCM audio into a temp file.
 pub fn start_capture() -> Result<(Child, PathBuf), String> {
+    // Ensure Parakeet is warming up while the user speaks if not already loaded.
+    preload();
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -172,6 +201,8 @@ pub fn start_capture() -> Result<(Child, PathBuf), String> {
             "1",
             "-ar",
             "16000",
+            "-flush_packets",
+            "1",
             "-f",
             "s16le",
         ])
@@ -206,7 +237,7 @@ pub fn stop_and_transcribe(
 ) {
     let (reply_tx, reply_rx) = async_channel::bounded(1);
     if worker_tx()
-        .send(TranscribeJob {
+        .send(WorkerMsg::Transcribe {
             child,
             pcm_path,
             reply_tx,
