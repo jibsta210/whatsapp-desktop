@@ -2100,7 +2100,7 @@ impl RuntimeState {
                 // small, so the snapshot clone is cheap — matching how
                 // save_lid_phone_map / save_contact_names are already offloaded.
                 let snapshot = self.read_watermarks.clone();
-                std::thread::spawn(move || save_read_watermarks(&snapshot));
+                tokio::task::spawn_blocking(move || save_read_watermarks(&snapshot));
                 changed = true;
             }
         }
@@ -2301,10 +2301,12 @@ impl RuntimeState {
             self.chats.push(summary);
             row_changed = true; // a brand-new row always needs an emit
         }
-        self.chats.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-        let _ = self.save_tx.send(self.chats.clone());
-        // Authoritative sidebar refresh — only when something actually changed.
+        // Only sort, persist, and notify the UI when something actually changed.
+        // During reconnect/reseed storms, unchanged upserts arrive in bursts;
+        // skipping the 3,700-item sort + clone + disk rewrite avoids massive churn.
         if row_changed {
+            self.chats.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+            let _ = self.save_tx.send(self.chats.clone());
             self.emit_row(&emit_id);
         }
     }
@@ -11863,6 +11865,10 @@ mod legacy_message_decode_tests {
 /// touches files that are already broken, so healthy chats are never rewritten.
 fn migrate_legacy_message_files() {
     let dir = messages_dir();
+    let marker = dir.join(".migrated_v3");
+    if marker.exists() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
@@ -11902,6 +11908,7 @@ fn migrate_legacy_message_files() {
     if healed > 0 {
         log::info!("startup migration: healed {healed} frozen message file(s)");
     }
+    let _ = std::fs::write(&marker, b"ok");
 }
 
 /// Resolve a reactor/sender JID to a display name from the shared contact

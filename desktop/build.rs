@@ -13,4 +13,6 @@ fn main() {
     println!("cargo:rustc-env=SOURCE_COMMIT_UNIX={ts}");
     println!("cargo:rerun-if-changed=../.git/HEAD");
     println!("cargo:rerun-if-changed=../.git/refs/heads");
+    #[cfg(target_os = "linux")]
+    println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib/whatsapp-desktop");
 }

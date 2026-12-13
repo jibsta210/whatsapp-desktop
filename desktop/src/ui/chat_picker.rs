@@ -1,7 +1,9 @@
 //! Universal chat/contact picker dialog.
 //! Used by: forward messages, share contact, and any future feature needing a chat selection.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -12,6 +14,10 @@ use libadwaita as adw;
 
 use crate::bridge::ChatSummary;
 
+const INITIAL_ROWS: usize = 60;
+const PAGE_ROWS: usize = 50;
+const MAX_SEARCH_ROWS: usize = 50;
+
 /// Result returned when user picks chats.
 pub enum PickerResult {
     /// User selected one or more chats
@@ -20,55 +26,32 @@ pub enum PickerResult {
     Cancelled,
 }
 
-/// Open a modal chat picker dialog.
-/// `title` — dialog title
-/// `multi_select` — allow multiple selections with checkboxes
-/// `parent` — parent window for modality
-/// `callback` — called with selected chat IDs when user confirms
-/// Resolve the best display name for each chat by applying the same lookup
-/// chain as the main sidebar (contact_names → lid_to_phone → phone_to_lid).
-/// Without this, the picker shows raw masked phone numbers like '+1......53'
-/// while the sidebar shows the real contact name.
-fn resolve_chat_names(chats: Vec<ChatSummary>) -> Vec<ChatSummary> {
-    let contact_names = crate::ui::runtime::load_contact_names();
-    let lid_to_phone = crate::ui::runtime::load_lid_phone_map();
-    // Build reverse map: phone → lid
-    let phone_to_lid: std::collections::HashMap<String, String> = lid_to_phone
-        .iter()
-        .map(|(lid, phone)| (phone.clone(), lid.clone()))
-        .collect();
+#[derive(Clone)]
+struct PickerEntry {
+    id: String,
+    name: String,
+    name_lower: String,
+    id_lower: String,
+    avatar_path: PathBuf,
+}
 
+/// Resolve the best display name for each chat when the caller didn't supply
+/// already-resolved summaries. Uses the in-memory global contact directory
+/// without touching disk redundantly.
+fn resolve_chat_names(chats: Vec<ChatSummary>) -> Vec<ChatSummary> {
+    let dir = crate::contacts::global();
     chats
         .into_iter()
         .map(|mut c| {
-            // 1. Direct contact_names lookup
-            if let Some(name) = contact_names.get(&c.id).cloned() {
+            if let Some(name) = dir.lookup(&c.id) {
                 c.name = name;
-                return c;
-            }
-            // 2. If chat_id is phone JID, reverse-look up LID and try
-            if c.id.ends_with("@s.whatsapp.net") {
-                if let Some(lid) = phone_to_lid.get(&c.id) {
-                    if let Some(name) = contact_names.get(lid).cloned() {
-                        c.name = name;
-                        return c;
-                    }
-                }
-            }
-            // 3. If chat_id is LID, resolve to phone and look up
-            if c.id.ends_with("@lid") {
-                if let Some(phone) = lid_to_phone.get(&c.id) {
-                    if let Some(name) = contact_names.get(phone).cloned() {
-                        c.name = name;
-                        return c;
-                    }
-                }
             }
             c
         })
         .collect()
 }
 
+/// Open a modal chat picker dialog.
 pub fn show_chat_picker(
     title: &str,
     multi_select: bool,
@@ -131,14 +114,15 @@ pub fn show_chat_picker_with_chats(
 
     let list = ListBox::new();
     list.add_css_class("navigation-sidebar");
-
-    let selected: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(pre_selected.to_vec()));
-
     if multi_select {
         list.set_selection_mode(gtk4::SelectionMode::None);
     } else {
         list.set_selection_mode(gtk4::SelectionMode::Single);
     }
+
+    let selected: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(pre_selected.to_vec()));
+    let selected_set: Rc<RefCell<HashSet<String>>> =
+        Rc::new(RefCell::new(pre_selected.iter().cloned().collect()));
 
     // Bottom bar for multi-select
     let bottom_bar = Box::new(Orientation::Horizontal, 8);
@@ -165,43 +149,63 @@ pub fn show_chat_picker_with_chats(
     bottom_bar.append(&count_label);
     bottom_bar.append(&send_btn);
 
-    // Rows are built in batches on idle and photos decoded after that. Doing
-    // all of it up front — ~3,700 rows, each decoding a JPEG from disk — held
-    // the window back for seconds every time it opened.
-    let photos: Rc<RefCell<std::collections::VecDeque<(adw::Avatar, std::path::PathBuf)>>> =
-        Rc::default();
-    let make_row: Rc<dyn Fn(&ChatSummary)> = {
+    // Pre-index all chats once in memory (<1ms for ~3,700 chats). Only a tiny
+    // window of rows is ever materialized as GTK widgets, so opening and
+    // typing in the search box stay instant regardless of chat count.
+    let pre_set: HashSet<&str> = pre_selected.iter().map(|s| s.as_str()).collect();
+    let mut entries: Vec<PickerEntry> = chats
+        .iter()
+        .filter(|c| !c.id.contains("@broadcast"))
+        .map(|c| {
+            let safe = c.id.replace(['/', '\\', '@', ':'], "_");
+            PickerEntry {
+                id_lower: c.id.to_lowercase(),
+                name_lower: c.name.to_lowercase(),
+                id: c.id.clone(),
+                name: c.name.clone(),
+                avatar_path: PathBuf::from("wa_avatars").join(format!("{safe}.jpg")),
+            }
+        })
+        .collect();
+    // Float pre-selected chats to the top so the user sees them immediately.
+    if !pre_set.is_empty() {
+        entries.sort_by_key(|e| !pre_set.contains(e.id.as_str()));
+    }
+    let entries = Rc::new(entries);
+
+    let make_row: Rc<dyn Fn(&PickerEntry)> = {
         let list = list.clone();
         let selected = selected.clone();
+        let selected_set = selected_set.clone();
         let count_label = count_label.clone();
         let send_btn = send_btn.clone();
-        let pre_selected = pre_selected.to_vec();
-        let photos = photos.clone();
-        Rc::new(move |chat: &ChatSummary| {
+        Rc::new(move |entry: &PickerEntry| {
             let row = ListBoxRow::new();
-            row.set_size_request(-1, 72);
+            row.set_size_request(-1, 64);
             let hbox = Box::new(Orientation::Horizontal, 12);
             hbox.set_margin_start(12);
             hbox.set_margin_end(12);
-            hbox.set_margin_top(12);
-            hbox.set_margin_bottom(12);
+            hbox.set_margin_top(8);
+            hbox.set_margin_bottom(8);
 
             if multi_select {
                 let check = gtk4::CheckButton::new();
-                if pre_selected.contains(&chat.id) {
+                if selected_set.borrow().contains(&entry.id) {
                     check.set_active(true);
                 }
-                let chat_id = chat.id.clone();
+                let chat_id = entry.id.clone();
                 let sel = selected.clone();
+                let sel_set = selected_set.clone();
                 let lbl_ref = count_label.clone();
                 let btn_ref = send_btn.clone();
                 check.connect_toggled(move |cb| {
                     let mut s = sel.borrow_mut();
+                    let mut ss = sel_set.borrow_mut();
                     if cb.is_active() {
-                        if !s.contains(&chat_id) {
+                        if ss.insert(chat_id.clone()) {
                             s.push(chat_id.clone());
                         }
-                    } else {
+                    } else if ss.remove(&chat_id) {
                         s.retain(|id| id != &chat_id);
                     }
                     let n = s.len();
@@ -216,12 +220,14 @@ pub fn show_chat_picker_with_chats(
                 hbox.append(&check);
             }
 
-            let av = adw::Avatar::new(52, Some(&chat.name), true);
-            let safe = chat.id.replace(['/', '\\', '@', ':'], "_");
-            let av_path = std::path::PathBuf::from("wa_avatars").join(format!("{safe}.jpg"));
-            photos.borrow_mut().push_back((av.clone(), av_path));
+            let av = adw::Avatar::new(44, Some(&entry.name), true);
+            if let Some(tex) =
+                crate::ui::texture_cache::texture_thumbnail(&entry.avatar_path, 96)
+            {
+                av.set_custom_image(Some(&tex));
+            }
 
-            let name_lbl = Label::new(Some(&chat.name));
+            let name_lbl = Label::new(Some(&entry.name));
             name_lbl.set_hexpand(true);
             name_lbl.set_halign(Align::Start);
             name_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
@@ -229,85 +235,111 @@ pub fn show_chat_picker_with_chats(
             hbox.append(&av);
             hbox.append(&name_lbl);
             row.set_child(Some(&hbox));
-            row.set_widget_name(&chat.id);
+            row.set_widget_name(&entry.id);
             list.append(&row);
         })
     };
-    let mut queue: std::collections::VecDeque<ChatSummary> = chats
-        .iter()
-        .filter(|c| !c.id.contains("@broadcast"))
-        .cloned()
-        .collect();
-    // Enough to fill the window on first paint.
-    for _ in 0..30 {
-        let Some(chat) = queue.pop_front() else {
-            break;
-        };
-        make_row(&chat);
+
+    // Track how many rows of the unfiltered list are currently materialized.
+    let rendered_count = Rc::new(Cell::new(0usize));
+    let active_query = Rc::new(RefCell::new(String::new()));
+
+    // Render initial visible slice synchronously (<5ms for 60 rows).
+    let initial = entries.len().min(INITIAL_ROWS);
+    for entry in &entries[..initial] {
+        make_row(entry);
     }
+    rendered_count.set(initial);
+
+    let scroll = ScrolledWindow::new();
+    scroll.set_child(Some(&list));
+    scroll.set_vexpand(true);
+    scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+
+    // Load more rows on demand when scrolling near the bottom (unfiltered mode).
     {
-        let queue = RefCell::new(queue);
-        let photos = photos.clone();
-        let list_weak = list.downgrade();
-        glib::idle_add_local(move || {
-            if list_weak.upgrade().is_none() {
-                return glib::ControlFlow::Break;
+        let entries_c = entries.clone();
+        let make_row_c = make_row.clone();
+        let rendered_c = rendered_count.clone();
+        let query_c = active_query.clone();
+        scroll.vadjustment().connect_value_changed(move |adj| {
+            if !query_c.borrow().is_empty() {
+                return;
             }
-            let mut q = queue.borrow_mut();
-            if !q.is_empty() {
-                for _ in 0..200 {
-                    let Some(chat) = q.pop_front() else {
-                        break;
-                    };
-                    make_row(&chat);
-                }
-                return glib::ControlFlow::Continue;
+            let remaining_px = adj.upper() - adj.page_size() - adj.value();
+            if remaining_px > 300.0 {
+                return;
             }
-            // Rows done; photos next, a few per turn.
-            let mut p = photos.borrow_mut();
-            for _ in 0..25 {
-                let Some((av, path)) = p.pop_front() else {
-                    return glib::ControlFlow::Break;
-                };
-                if path.exists()
-                    && let Some(tex) = crate::ui::texture_cache::texture_thumbnail(&path, 96)
-                {
-                    av.set_custom_image(Some(&tex));
-                }
+            let cur = rendered_c.get();
+            if cur >= entries_c.len() {
+                return;
             }
-            glib::ControlFlow::Continue
+            let end = (cur + PAGE_ROWS).min(entries_c.len());
+            for entry in &entries_c[cur..end] {
+                make_row_c(entry);
+            }
+            rendered_c.set(end);
         });
     }
 
-    // Search filter
-    let search_weak = search.downgrade();
-    list.set_filter_func(move |row| {
-        let Some(search) = search_weak.upgrade() else {
-            return true;
-        };
-        let q = search.text().to_lowercase();
-        if q.is_empty() {
-            return true;
-        }
-        let q_digits: String = q.chars().filter(|c| c.is_ascii_digit()).collect();
-        let jid = row.widget_name().to_lowercase();
-        if !q_digits.is_empty() && jid.contains(&q_digits) {
-            return true;
-        }
-        row.child()
-            .and_then(|hb| hb.last_child())
-            .and_then(|c| c.downcast::<Label>().ok())
-            .map(|l| l.text().to_lowercase().contains(&q))
-            .unwrap_or(true)
-    });
-    search.connect_search_changed({
+    // Fast in-memory search (debounced 40ms): filters the pre-lowercased Vec
+    // and materializes at most MAX_SEARCH_ROWS widgets.
+    {
+        let entries_c = entries.clone();
+        let make_row_c = make_row.clone();
         let list_weak = list.downgrade();
-        move |_| {
-            if let Some(list) = list_weak.upgrade() {
-                list.invalidate_filter();
-            }
-        }
-    });
+        let rendered_c = rendered_count.clone();
+        let query_c = active_query.clone();
+        let scroll_c = scroll.clone();
+        let debounce_gen = Rc::new(Cell::new(0u64));
+        search.connect_search_changed(move |entry| {
+            let q = entry.text().trim().to_lowercase();
+            let seq = debounce_gen.get().wrapping_add(1);
+            debounce_gen.set(seq);
+            let gen_ref = debounce_gen.clone();
+            let entries_c = entries_c.clone();
+            let make_row_c = make_row_c.clone();
+            let list_weak = list_weak.clone();
+            let rendered_c = rendered_c.clone();
+            let query_c = query_c.clone();
+            let scroll_c = scroll_c.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(40), move || {
+                if gen_ref.get() != seq {
+                    return;
+                }
+                let Some(list) = list_weak.upgrade() else {
+                    return;
+                };
+                *query_c.borrow_mut() = q.clone();
+                while let Some(child) = list.first_child() {
+                    list.remove(&child);
+                }
+                scroll_c.vadjustment().set_value(0.0);
+                if q.is_empty() {
+                    let initial = entries_c.len().min(INITIAL_ROWS);
+                    for item in &entries_c[..initial] {
+                        make_row_c(item);
+                    }
+                    rendered_c.set(initial);
+                } else {
+                    let q_digits: String = q.chars().filter(|c| c.is_ascii_digit()).collect();
+                    let mut count = 0usize;
+                    for item in entries_c.iter() {
+                        let matched = item.name_lower.contains(&q)
+                            || (!q_digits.is_empty() && item.id_lower.contains(&q_digits));
+                        if matched {
+                            make_row_c(item);
+                            count += 1;
+                            if count >= MAX_SEARCH_ROWS {
+                                break;
+                            }
+                        }
+                    }
+                    rendered_c.set(count);
+                }
+            });
+        });
+    }
 
     // Row click for single-select: select and close
     if !multi_select {
@@ -323,12 +355,11 @@ pub fn show_chat_picker_with_chats(
     } else {
         // Row click toggles checkbox
         list.connect_row_activated(move |_, row| {
-            if let Some(hbox) = row.child() {
-                if let Some(first) = hbox.first_child() {
-                    if let Ok(cb) = first.downcast::<gtk4::CheckButton>() {
-                        cb.set_active(!cb.is_active());
-                    }
-                }
+            if let Some(hbox) = row.child()
+                && let Some(first) = hbox.first_child()
+                && let Ok(cb) = first.downcast::<gtk4::CheckButton>()
+            {
+                cb.set_active(!cb.is_active());
             }
         });
 
@@ -345,11 +376,6 @@ pub fn show_chat_picker_with_chats(
         });
     }
 
-    let scroll = ScrolledWindow::new();
-    scroll.set_child(Some(&list));
-    scroll.set_vexpand(true);
-    scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-
     vbox.append(&search);
     vbox.append(&scroll);
     if multi_select {
@@ -358,4 +384,5 @@ pub fn show_chat_picker_with_chats(
     }
     win.set_child(Some(&vbox));
     win.present();
+    search.grab_focus();
 }

@@ -257,7 +257,6 @@ impl ChatListPanel {
 
         // Filter
         {
-            let search_clone = search.clone();
             let weak = Rc::downgrade(&inner);
             inner.list_box.set_filter_func(move |row| {
                 let Some(inner) = weak.upgrade() else {
@@ -303,16 +302,17 @@ impl ChatListPanel {
                     return false;
                 }
 
-                let query = search_clone.text().to_lowercase();
+                // Read the pre-lowercased query from inner instead of calling
+                // search.text().to_lowercase() 350× per filter pass.
+                let query = inner.search_query.borrow();
                 if query.is_empty() {
                     return true;
                 }
-                chat_row.chat_name.to_lowercase().contains(&query)
-                    || id.to_lowercase().contains(&query)
+                chat_row.chat_name.to_lowercase().contains(query.as_str())
+                    || id.to_lowercase().contains(query.as_str())
             });
 
             search.connect_search_changed({
-                let list = inner.list_box.clone();
                 let msg_section = inner.msg_results_section.clone();
                 let msg_box = inner.msg_results_box.clone();
                 let on_select = inner.on_select.clone();
@@ -325,8 +325,8 @@ impl ChatListPanel {
                         return;
                     };
                     *inner.search_query.borrow_mut() = query.trim().to_lowercase();
+                    // reconcile_materialized_rows already invalidates sort & filter
                     reconcile_materialized_rows(&inner);
-                    list.invalidate_filter();
                     if query.trim().is_empty() || query.len() < 2 {
                         msg_section.set_visible(false);
                         // Clear old results
@@ -586,32 +586,39 @@ impl ChatListPanel {
             .catalog
             .borrow_mut()
             .insert(chat.id.clone(), chat.clone());
-        let ordering_changed = previous.as_ref().is_none_or(|old| {
-            old.timestamp != chat.timestamp
-                || old.is_pinned != chat.is_pinned
+        let already_materialized = self.inner.rows.borrow().contains_key(&chat.id);
+        let ts_changed = previous
+            .as_ref()
+            .is_none_or(|old| old.timestamp != chat.timestamp);
+        let flags_changed = previous.as_ref().is_none_or(|old| {
+            old.is_pinned != chat.is_pinned
                 || old.is_favorite != chat.is_favorite
                 || old.is_archived != chat.is_archived
                 || old.is_group != chat.is_group
                 || old.unread_count != chat.unread_count
         });
 
-        if ordering_changed {
-            reconcile_materialized_rows(&self.inner);
-        }
-        if let Some(row) = self.inner.rows.borrow().get(&chat.id) {
-            apply_materialized_summary(row, chat);
-        }
+        // Update timestamp BEFORE sort invalidation so the sort func sees the
+        // new value immediately.
         self.inner
             .timestamps
             .borrow_mut()
             .insert(chat.id.clone(), chat.timestamp);
-        if previous
-            .as_ref()
-            .is_none_or(|old| old.timestamp != chat.timestamp)
-        {
+
+        let reconciled = if !already_materialized || flags_changed {
+            reconcile_materialized_rows(&self.inner);
+            true
+        } else {
+            false
+        };
+        if let Some(row) = self.inner.rows.borrow().get(&chat.id) {
+            apply_materialized_summary(row, chat);
+        }
+        // Avoid redundant double sort/filter invalidations when reconcile
+        // already triggered them.
+        if !reconciled && ts_changed {
             self.inner.list_box.invalidate_sort();
         }
-        self.inner.list_box.invalidate_filter();
     }
 
     /// Feed a just-arrived message into the stealth-peek cache and let it

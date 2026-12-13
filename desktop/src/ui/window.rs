@@ -218,7 +218,6 @@ struct MainWindowInner {
     /// running. We reference-count instead: reveal while > 0.
     sync_count: std::cell::Cell<u32>,
     bridge: Arc<Bridge>,
-    debug_buf: gtk4::TextBuffer,
     debug_revealer: Revealer,
     own_avatar: libadwaita::Avatar,
     own_jid: RefCell<String>,
@@ -384,8 +383,6 @@ impl MainWindow {
         sync_revealer.set_child(Some(&sync_bar));
         sync_revealer.set_reveal_child(false);
 
-        // Debug buffer (kept for log_debug but not shown in UI)
-        let debug_buf = gtk4::TextBuffer::new(None::<&gtk4::TextTagTable>);
         let debug_revealer = Revealer::new();
 
         // ── Icon rail (thin left panel like WhatsApp Web) ──
@@ -512,7 +509,6 @@ impl MainWindow {
             sync_progress,
             sync_count: std::cell::Cell::new(0),
             bridge,
-            debug_buf,
             debug_revealer,
             own_avatar,
             own_jid: RefCell::new(String::new()),
@@ -785,110 +781,8 @@ impl MainWindow {
         Some(self.inner.window.clone().upcast())
     }
 
-    fn log_debug(&self, msg: &str) {
-        let buf = &self.inner.debug_buf;
-        let mut end = buf.end_iter();
-        let ts = chrono::Local::now().format("%H:%M:%S%.3f");
-        buf.insert(&mut end, &format!("[{ts}] {msg}\n"));
-        // Keep buffer from growing unbounded — trim to last 500 lines
-        let line_count = buf.line_count();
-        if line_count > 500 {
-            let mut start = buf.start_iter();
-            let mut trim_end = buf.iter_at_line(line_count - 500).unwrap_or(start);
-            buf.delete(&mut start, &mut trim_end);
-        }
-    }
-
     pub fn handle_event(&self, event: WaEvent) {
         let inner = &self.inner;
-        // Log event to debug console
-        let debug_line = match &event {
-            WaEvent::QrCode(_) => "QrCode received".to_string(),
-            WaEvent::Connected { .. } => "Connected".to_string(),
-            WaEvent::Disconnected(r) => format!("Disconnected: {r}"),
-            WaEvent::LoggedOut(r) => format!("LoggedOut: {r}"),
-            WaEvent::ChatsLoaded(c) => format!("ChatsLoaded: {} chats", c.len()),
-            WaEvent::ChatAdded(c) => format!("ChatAdded: {} ({})", c.name, c.id),
-            WaEvent::MessageReceived(m) => format!(
-                "MessageReceived: chat={} id={} text={:?}",
-                m.chat_id,
-                m.id,
-                m.text
-                    .as_deref()
-                    .unwrap_or("[media]")
-                    .chars()
-                    .take(40)
-                    .collect::<String>()
-            ),
-            WaEvent::MessageConfirmed {
-                tmp_id, real_id, ..
-            } => format!("MessageConfirmed: {tmp_id} → {real_id}"),
-            WaEvent::MessageFailed { msg_id, .. } => format!("MessageFailed: {msg_id}"),
-            WaEvent::HistoryMessages {
-                chat_id, messages, ..
-            } => format!("HistoryMessages: chat={chat_id} count={}", messages.len()),
-            WaEvent::TypingIndicator {
-                chat_id, is_typing, ..
-            } => format!("Typing: {chat_id} {is_typing}"),
-            WaEvent::ReceiptUpdate { msg_id, .. } => format!("Receipt: {msg_id}"),
-            WaEvent::ChatReadOnOtherDevice { chat_id } => format!("ReadOnOtherDevice: {chat_id}"),
-            WaEvent::OwnProfile { .. } => "OwnProfile loaded".to_string(),
-            WaEvent::PollVoteUpdate {
-                poll_msg_id,
-                all_votes,
-                ..
-            } => format!("PollVote: {} voters on {poll_msg_id}", all_votes.len()),
-            WaEvent::SyncProgress(s) => format!("SyncProgress: {s}"),
-            WaEvent::ChatNameUpdated { chat_id, name } => {
-                format!("NameUpdated: {chat_id} → {name}")
-            }
-            WaEvent::ChatRowChanged(c) => format!(
-                "ChatRowChanged: {} unread={} ts={} preview={:?}",
-                c.id,
-                c.unread_count,
-                c.timestamp,
-                c.last_message.chars().take(40).collect::<String>()
-            ),
-            WaEvent::MediaReady {
-                msg_id, chat_id, ..
-            } => format!("MediaReady: {msg_id} in {chat_id}"),
-            WaEvent::AvatarReady { chat_id, .. } => format!("AvatarReady: {chat_id}"),
-            WaEvent::ReactionUpdated {
-                msg_id, reactions, ..
-            } => {
-                format!("Reaction: {msg_id} ({} total)", reactions.len())
-            }
-            WaEvent::MessageStarred {
-                msg_id, starred, ..
-            } => format!("Star: {msg_id} {starred}"),
-            WaEvent::MessagePinned { msg_id, .. } => format!("Pin: {msg_id}"),
-            WaEvent::MessageDeletedLocal { msg_id, .. } => format!("DeleteLocal: {msg_id}"),
-            WaEvent::MessageEdited { msg_id, .. } => format!("MessageEdited: {msg_id}"),
-            WaEvent::EditFailed { msg_id, .. } => format!("EditFailed: {msg_id}"),
-            WaEvent::SenderNameResolved { sender_id, .. } => {
-                format!("SenderNameResolved: {sender_id}")
-            }
-            WaEvent::ErrorToast(msg) => format!("ErrorToast: {msg}"),
-            WaEvent::InfoToast(msg) => format!("InfoToast: {msg}"),
-            WaEvent::UpdateReadyToast(msg) => format!("UpdateReady: {msg}"),
-            WaEvent::TwoFactorCodeDetected { msg_id, .. } => {
-                format!("TwoFactorCodeDetected({msg_id})")
-            }
-            WaEvent::GroupInviteLink { link, .. } => format!("InviteLink: {link}"),
-            WaEvent::ForwardComplete { count, .. } => format!("Forwarded: {count} msgs"),
-            WaEvent::ChatListForPicker(c) => format!("ChatListForPicker: {} chats", c.len()),
-            WaEvent::ContactProfile { chat_id, .. } => format!("ContactProfile: {chat_id}"),
-            WaEvent::GroupProfile {
-                chat_id, subject, ..
-            } => format!("GroupProfile: {chat_id} {subject}"),
-            WaEvent::PhoneLookupResult {
-                phone,
-                is_registered,
-                ..
-            } => format!("PhoneLookup: {phone} registered={is_registered}"),
-            _ => "Event".to_string(),
-        };
-        self.log_debug(&debug_line);
 
         match event {
             WaEvent::QrCode(qr) => {
@@ -1139,21 +1033,15 @@ impl MainWindow {
                     .set_chat_favorite(&chat.id, chat.is_favorite);
                 inner.chat_list.add_chat(chat);
                 if needs_rail_refresh {
-                    let rail = inner.rail_favourites.clone();
-                    let cv = inner.chat_view.clone();
-                    let br = inner.bridge.clone();
-                    let list = inner.chat_list.clone();
-                    let stack = inner.sidebar_stack.clone();
-                    let profile = inner.profile_revealer.clone();
-                    let app = inner.gtk_app.clone();
-                    glib::timeout_add_local_once(
-                        std::time::Duration::from_millis(800),
-                        move || {
-                            let chats = crate::ui::runtime::load_chats();
-                            populate_rail_favourites(
-                                &rail, &chats, &cv, &br, &list, &stack, &profile, &app,
-                            );
-                        },
+                    schedule_rail_refresh(
+                        &inner.rail_favourites,
+                        &inner.chat_view,
+                        &inner.bridge,
+                        &inner.chat_list,
+                        &inner.sidebar_stack,
+                        &inner.profile_revealer,
+                        &inner.gtk_app,
+                        800,
                     );
                 }
             }
@@ -1503,37 +1391,30 @@ impl MainWindow {
             }
             WaEvent::ChatPinned { chat_id, pinned } => {
                 inner.chat_list.set_chat_pinned(&chat_id, pinned);
-                // Refresh rail after short delay (wait for disk flush)
-                let rail = inner.rail_favourites.clone();
-                let cv = inner.chat_view.clone();
-                let br = inner.bridge.clone();
-                let list = inner.chat_list.clone();
-                let stack = inner.sidebar_stack.clone();
-                let profile = inner.profile_revealer.clone();
-                let app = inner.gtk_app.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
-                    let chats = crate::ui::runtime::load_chats();
-                    populate_rail_favourites(
-                        &rail, &chats, &cv, &br, &list, &stack, &profile, &app,
-                    );
-                });
+                schedule_rail_refresh(
+                    &inner.rail_favourites,
+                    &inner.chat_view,
+                    &inner.bridge,
+                    &inner.chat_list,
+                    &inner.sidebar_stack,
+                    &inner.profile_revealer,
+                    &inner.gtk_app,
+                    500,
+                );
             }
             WaEvent::ChatFavorited { chat_id, favorite } => {
                 inner.chat_list.set_chat_favorite(&chat_id, favorite);
                 inner.chat_view.set_chat_favorite(&chat_id, favorite);
-                let rail = inner.rail_favourites.clone();
-                let cv = inner.chat_view.clone();
-                let br = inner.bridge.clone();
-                let list = inner.chat_list.clone();
-                let stack = inner.sidebar_stack.clone();
-                let profile = inner.profile_revealer.clone();
-                let app = inner.gtk_app.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
-                    let chats = crate::ui::runtime::load_chats();
-                    populate_rail_favourites(
-                        &rail, &chats, &cv, &br, &list, &stack, &profile, &app,
-                    );
-                });
+                schedule_rail_refresh(
+                    &inner.rail_favourites,
+                    &inner.chat_view,
+                    &inner.bridge,
+                    &inner.chat_list,
+                    &inner.sidebar_stack,
+                    &inner.profile_revealer,
+                    &inner.gtk_app,
+                    500,
+                );
             }
             WaEvent::ChatDeleted { chat_id } => {
                 inner.chat_list.remove_chat(&chat_id);
@@ -1897,6 +1778,53 @@ fn save_rail_order(order: &[String]) {
     if let Ok(data) = serde_json::to_string(order) {
         let _ = std::fs::write(RAIL_ORDER_FILE, data);
     }
+}
+
+/// Debounced, off-thread rail refresh so bursts of pinned/favourite updates
+/// never block the GTK main thread with repeated `load_chats()` disk reads.
+#[allow(clippy::too_many_arguments)]
+fn schedule_rail_refresh(
+    rail: &Box,
+    cv: &crate::ui::chat_view::ChatViewPanel,
+    br: &Arc<crate::bridge::Bridge>,
+    list: &ChatListPanel,
+    stack: &gtk4::Stack,
+    profile: &gtk4::Revealer,
+    app: &adw::Application,
+    delay_ms: u64,
+) {
+    thread_local! {
+        static RAIL_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let seq = RAIL_GEN.with(|g| {
+        let next = g.get().wrapping_add(1);
+        g.set(next);
+        next
+    });
+    let rail = rail.clone();
+    let cv = cv.clone();
+    let br = br.clone();
+    let list = list.clone();
+    let stack = stack.clone();
+    let profile = profile.clone();
+    let app = app.clone();
+    glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), move || {
+        if RAIL_GEN.with(|g| g.get()) != seq {
+            return;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(crate::ui::runtime::load_chats());
+        });
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(chats) = rx.recv().await {
+                if RAIL_GEN.with(|g| g.get()) != seq {
+                    return;
+                }
+                populate_rail_favourites(&rail, &chats, &cv, &br, &list, &stack, &profile, &app);
+            }
+        });
+    });
 }
 
 /// Populate the icon rail with pinned/favourite chat avatars.

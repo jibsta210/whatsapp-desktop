@@ -810,7 +810,7 @@ impl ChatViewPanel {
         ac_toggle.add_css_class("flat");
         ac_toggle.set_valign(Align::Center);
         ac_toggle.set_tooltip_text(Some(
-            "Autocorrect mode: ON = wait for correction before sending, OFF = send immediately",
+            "AI Autocorrect on send: ON = fix typos & punctuation when sending, OFF = send as-is",
         ));
         {
             let delay = ac_delay_send.clone();
@@ -819,13 +819,16 @@ impl ChatViewPanel {
             });
         }
 
-        // Voice note record button — toggles to stop when recording
+        // Voice dictation button (left-click: dictate to text with Parakeet;
+        // right-click: record WhatsApp voice note)
         let mic_btn = Button::from_icon_name("audio-input-microphone-symbolic");
         mic_btn.add_css_class("flat");
         mic_btn.add_css_class("input-action-btn");
         mic_btn.set_valign(Align::Center);
         mic_btn.set_margin_end(2);
-        mic_btn.set_tooltip_text(Some("Record voice note"));
+        mic_btn.set_tooltip_text(Some(
+            "Voice dictation (click to start/stop, right-click for voice note)",
+        ));
 
         // All inside the single rounded frame
         input_frame.append(&emoji_btn);
@@ -1165,23 +1168,8 @@ impl ChatViewPanel {
             starred_msgs: RefCell::new(HashSet::new()),
         });
 
-        // Poll AI autocorrect in-flight status to toggle the spinner.
-        // 500ms is plenty — spinner is purely cosmetic feedback, no need to
-        // wake the main loop 10×/sec just to watch a flag.
-        {
-            let spinner = inner.ai_spinner.clone();
-            gtk4::glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
-                let correcting = crate::ui::autocorrect::is_correcting();
-                if correcting && !spinner.is_visible() {
-                    spinner.set_visible(true);
-                    spinner.start();
-                } else if !correcting && spinner.is_visible() {
-                    spinner.stop();
-                    spinner.set_visible(false);
-                }
-                gtk4::glib::ControlFlow::Continue
-            });
-        }
+        // ai_spinner is now driven directly by on-send AC / voice transcription
+        // callbacks instead of a perpetual 500ms main-loop polling timer.
 
         // Detect user scroll via EventControllerScroll (mouse wheel / touchpad).
         // This is more reliable than vadjustment signals for tracking user intent.
@@ -1896,38 +1884,93 @@ impl ChatViewPanel {
                 })
             };
 
-            // Press-and-hold: press starts recording, release stops and shows review
-            let press_gesture = gtk4::GestureLongPress::new();
-            // GTK requires a delay factor in the 0.5..=2.0 range. Using the
-            // minimum keeps press-and-hold responsive without runtime warnings.
-            press_gesture.set_delay_factor(0.5);
-            let sr = start_recording.clone();
-            press_gesture.connect_pressed(move |_, _, _| {
-                (sr)();
-            });
-            mic_btn.add_controller(press_gesture);
-
-            // Release → stop recording and show review
-            let release_ctl = gtk4::GestureClick::new();
-            release_ctl.set_button(1);
-            let rec_for_release = recording.clone();
-            let sar = stop_and_review.clone();
-            release_ctl.connect_released(move |_, _, _, _| {
-                if rec_for_release.get() {
-                    (sar)();
+            // Right-click on mic button toggles traditional voice-note recording.
+            let right_click = gtk4::GestureClick::new();
+            right_click.set_button(3);
+            let sr_note = start_recording.clone();
+            let sar_note = stop_and_review.clone();
+            let rec_for_note = recording.clone();
+            right_click.connect_pressed(move |_, _, _, _| {
+                if rec_for_note.get() {
+                    (sar_note)();
+                } else {
+                    (sr_note)();
                 }
             });
-            mic_btn.add_controller(release_ctl);
+            mic_btn.add_controller(right_click);
 
-            // Also support click to toggle for accessibility
-            let sr2 = start_recording.clone();
-            let sar2 = stop_and_review.clone();
-            let rec_for_click = recording.clone();
+            // Left-click on mic button toggles local voice dictation (Parakeet TDT)
+            // directly into the message composer.
+            let dictating: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+            let dict_child: Rc<RefCell<Option<std::process::Child>>> = Rc::new(RefCell::new(None));
+            let dict_path: Rc<RefCell<Option<std::path::PathBuf>>> = Rc::new(RefCell::new(None));
+            let mic_btn_d = mic_btn.clone();
+            let inner_d = inner.clone();
+            let rec_check = recording.clone();
+            let sar_check = stop_and_review.clone();
             mic_btn.connect_clicked(move |_| {
-                if rec_for_click.get() {
-                    (sar2)();
+                // If currently recording a voice note (started via right-click), stop it.
+                if rec_check.get() {
+                    (sar_check)();
+                    return;
+                }
+                if !dictating.get() {
+                    match crate::ui::voice_dictation::start_capture() {
+                        Ok((child, path)) => {
+                            *dict_child.borrow_mut() = Some(child);
+                            *dict_path.borrow_mut() = Some(path);
+                            dictating.set(true);
+                            mic_btn_d.set_icon_name("media-playback-stop-symbolic");
+                            mic_btn_d.add_css_class("destructive-action");
+                            mic_btn_d.set_tooltip_text(Some("Listening… click to transcribe"));
+                        }
+                        Err(e) => {
+                            log::warn!("voice-dictation start failed: {e}");
+                            mic_btn_d.set_tooltip_text(Some(&format!("Dictation error: {e}")));
+                        }
+                    }
                 } else {
-                    (sr2)();
+                    dictating.set(false);
+                    mic_btn_d.set_icon_name("audio-input-microphone-symbolic");
+                    mic_btn_d.remove_css_class("destructive-action");
+                    mic_btn_d.set_tooltip_text(Some(
+                        "Voice dictation (click to start/stop, right-click for voice note)",
+                    ));
+                    let child = dict_child.borrow_mut().take();
+                    let Some(path) = dict_path.borrow_mut().take() else {
+                        return;
+                    };
+                    inner_d.ai_spinner.set_visible(true);
+                    inner_d.ai_spinner.start();
+                    let inner_done = inner_d.clone();
+                    let mic_btn_err = mic_btn_d.clone();
+                    crate::ui::voice_dictation::stop_and_transcribe(child, path, move |res| {
+                        inner_done.ai_spinner.stop();
+                        inner_done.ai_spinner.set_visible(false);
+                        match res {
+                            Ok(text) if !text.is_empty() => {
+                                let buf = inner_done.input_view.buffer();
+                                let existing = buf
+                                    .text(&buf.start_iter(), &buf.end_iter(), false)
+                                    .to_string();
+                                let mut end = buf.end_iter();
+                                if !existing.is_empty()
+                                    && !existing.ends_with(char::is_whitespace)
+                                {
+                                    buf.insert(&mut end, " ");
+                                    end = buf.end_iter();
+                                }
+                                buf.insert(&mut end, &text);
+                                inner_done.input_view.grab_focus();
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                log::warn!("voice-dictation failed: {e}");
+                                mic_btn_err
+                                    .set_tooltip_text(Some(&format!("Dictation error: {e}")));
+                            }
+                        }
+                    });
                 }
             });
         }
@@ -3338,12 +3381,13 @@ impl ChatViewPanel {
 
             log::info!("AC delay: deferring send until AI correction completes");
 
-            // Ensure the bounce is visible for at least 600ms even if AI returns fast.
-            // Without this, a fast AI response would kill the bounce on the first frame.
-            let min_bounce_ms = 600u64;
-            let bounce_start = std::time::Instant::now();
+            inner.ai_spinner.set_visible(true);
+            inner.ai_spinner.start();
+            let spinner_done = inner.ai_spinner.clone();
             let original_for_guard = text.clone();
-            let send_with_min_bounce = move |final_text: String| {
+            let send_after_ac = move |final_text: String| {
+                spinner_done.stop();
+                spinner_done.set_visible(false);
                 // Guard: if AI returned less than half the original, it truncated — use original
                 let safe_text = if final_text.len() * 2 < original_for_guard.len() {
                     log::warn!(
@@ -3355,20 +3399,9 @@ impl ChatViewPanel {
                 } else {
                     final_text
                 };
-                let elapsed = bounce_start.elapsed().as_millis() as u64;
-                if elapsed >= min_bounce_ms {
-                    send_network(safe_text);
-                } else {
-                    let remaining = min_bounce_ms - elapsed;
-                    gtk4::glib::timeout_add_local_once(
-                        std::time::Duration::from_millis(remaining),
-                        move || {
-                            send_network(safe_text);
-                        },
-                    );
-                }
+                send_network(safe_text);
             };
-            crate::ui::autocorrect::correct_for_send(text, send_with_min_bounce);
+            crate::ui::autocorrect::correct_for_send(text, send_after_ac);
         } else {
             // AC delay OFF — quick pill→bubble settle animation, then send
             if let Some(bubble) = inner.bubbles.borrow().get(&tmp_id_for_pilafy) {
@@ -4523,13 +4556,29 @@ impl ChatViewPanel {
             inner.oldest_ts.set(*ts);
         }
 
-        // Removing content above the viewport shrinks the scrollable area;
-        // without compensation the view jumps.
+        // Removing content above the viewport shrinks the scrollable area on
+        // the next layout pass; compensate synchronously if GTK already
+        // updated upper, and otherwise once layout settles on idle.
         let shrank = before_upper - adj.upper();
         if shrank > 0.0 {
             inner.shifting.set(true);
             adj.set_value((before_value - shrank).max(0.0));
             inner.shifting.set(false);
+        } else {
+            let inner_c = inner.clone();
+            let epoch = inner.view_epoch.get();
+            glib::idle_add_local_once(move || {
+                if inner_c.view_epoch.get() != epoch || inner_c.at_bottom.get() {
+                    return;
+                }
+                let adj = inner_c.scroll.vadjustment();
+                let shrank = before_upper - adj.upper();
+                if shrank > 0.5 {
+                    inner_c.shifting.set(true);
+                    adj.set_value((adj.value() - shrank).max(0.0));
+                    inner_c.shifting.set(false);
+                }
+            });
         }
         Self::strace(
             inner,
@@ -4576,7 +4625,7 @@ impl ChatViewPanel {
         let still_moving = inner
             .last_motion
             .get()
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(60));
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(200));
         let velocity = inner.velocity.get();
         if !still_moving || velocity.abs() < FLING_MIN_SPEED {
             return;
@@ -4705,33 +4754,21 @@ impl ChatViewPanel {
             if inner_c.view_epoch.get() != epoch {
                 return glib::ControlFlow::Break;
             }
-            let adj = inner_c.scroll.vadjustment();
 
             if queue.borrow().is_empty() {
                 Self::strace(
                     &inner_c,
                     format_args!("PAGE inserted shift={:+.0}", inner_c.page_shift.get()),
                 );
-                // GTK4's GL renderer does not reliably paint widgets inserted
-                // at the top — they stay invisible until something else damages
-                // the surface. The hide/show cycle forces a full re-render.
-                // Guard the value across it: if the collapse reaches the
-                // adjustment it clamps to zero, and that is a jump to the top.
-                let held = adj.value();
-                inner_c.shifting.set(true);
-                inner_c.messages_box.set_visible(false);
-                inner_c.messages_box.set_visible(true);
-                if (adj.value() - held).abs() > 0.5 {
-                    adj.set_value(held);
-                }
-                inner_c.shifting.set(false);
-                // The re-render above re-measures every bubble, and the page's
-                // heights go on settling for a few frames (the trace shows
-                // +96 to +538px arriving after the insert). That is still
-                // movement above the viewport, so keep following it until it
-                // has had time to finish before handing position back.
+                // Damage the surface so GTK4's GL renderer paints newly
+                // prepended rows without unmapping/remapping all 400 children
+                // (the old set_visible(false/true) caused massive re-layout jank).
+                inner_c.messages_box.queue_draw();
+                // Allow one brief layout settle (~40ms) so the last chunk's
+                // height delta is absorbed by connect_changed, then immediately
+                // hand control back so fast upward scrolling never stalls.
                 let inner_s = inner_c.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
+                glib::timeout_add_local_once(std::time::Duration::from_millis(40), move || {
                     if inner_s.view_epoch.get() != epoch {
                         return;
                     }
@@ -4744,9 +4781,6 @@ impl ChatViewPanel {
                         &inner_s,
                         format_args!("PAGE settled shift={:+.0}", inner_s.page_shift.get()),
                     );
-                    // A page can be shorter than the trigger distance.
-                    // Keep filling until there is real runway above,
-                    // otherwise the next scroll stalls at the wall.
                     if inner_s.has_more_history.get()
                         && inner_s.scroll_pending.get() == 0
                         && adj.value() <= PREFETCH_BASE_PX
@@ -4833,25 +4867,26 @@ impl ChatViewPanel {
         // placeholder, and that row construction cannot consume its duration.
         Self::start_chat_switch_animation(&self.inner);
 
-        // BULLETPROOF PAINT FIX:
-        // GTK4's GL renderer occasionally fails to paint newly-rendered
-        // bubbles until something damages the surface. History bubbles no
-        // longer animate, so one short delayed invalidation is sufficient and
-        // avoids holding the chat in an animated/layout-heavy state for 700ms.
+        // Damage the surface on the next idle pass so GTK4's GL renderer
+        // paints newly added history bubbles without unmapping/remapping the
+        // whole message tree.
         {
             let inner_w = Rc::downgrade(&self.inner);
-            glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
+            let epoch = self.inner.view_epoch.get();
+            glib::idle_add_local_once(move || {
                 let Some(inner) = inner_w.upgrade() else {
                     return;
                 };
-                Self::strace(&inner, format_args!("REPAINT(120ms) before"));
-                inner.shifting.set(true);
-                inner.messages_box.set_visible(false);
-                inner.messages_box.set_visible(true);
-                let adj = inner.scroll.vadjustment();
-                adj.set_value(adj.upper() - adj.page_size());
-                inner.shifting.set(false);
-                inner.scroll_pending.set(2);
+                if inner.view_epoch.get() != epoch {
+                    return;
+                }
+                inner.messages_box.queue_draw();
+                if inner.at_bottom.get() {
+                    let adj = inner.scroll.vadjustment();
+                    inner.shifting.set(true);
+                    adj.set_value((adj.upper() - adj.page_size()).max(0.0));
+                    inner.shifting.set(false);
+                }
             });
         }
     }
@@ -4897,38 +4932,6 @@ impl ChatViewPanel {
                 }
                 None => false,
             }
-        };
-
-        // If no match AND this is a self-message, try refreshing the LID map
-        // from disk (runtime may have learned new mappings after we loaded).
-        let is_current = if !is_current && msg.is_from_me {
-            let fresh = crate::ui::runtime::load_lid_phone_map();
-            let current = inner.current_chat_id.borrow();
-            let matched = match current.as_deref() {
-                Some(cid) => {
-                    let cid_phone = fresh.get(cid).map(|s| s.as_str());
-                    let cid_lid = fresh
-                        .iter()
-                        .find(|(_, v)| v.as_str() == cid)
-                        .map(|(k, _)| k.as_str());
-                    let msg_phone = fresh.get(&msg.chat_id).map(|s| s.as_str());
-                    let msg_lid = fresh
-                        .iter()
-                        .find(|(_, v)| v.as_str() == msg.chat_id.as_str())
-                        .map(|(k, _)| k.as_str());
-                    cid_phone == Some(msg.chat_id.as_str())
-                        || cid_lid == Some(msg.chat_id.as_str())
-                        || msg_phone == Some(cid)
-                        || msg_lid == Some(cid)
-                }
-                None => false,
-            };
-            if matched {
-                *inner.lid_to_phone.borrow_mut() = fresh;
-            }
-            matched
-        } else {
-            is_current
         };
 
         if !is_current {
@@ -5397,11 +5400,9 @@ impl ChatViewPanel {
 
                 for candidate in &candidates {
                     let safe = candidate.replace(['/', '\\', '@', ':'], "_");
-                    let path = std::path::PathBuf::from("wa_avatars").join(format!("{safe}.jpg"));
-                    if path.exists() {
-                        if let Ok(abs) = path.canonicalize() {
-                            bubble.set_avatar_image(&abs.to_string_lossy());
-                        }
+                    let path = format!("wa_avatars/{safe}.jpg");
+                    if crate::ui::texture_cache::texture_thumbnail(&path, 96).is_some() {
+                        bubble.set_avatar_image(&path);
                         break 'avatar;
                     }
                 }
@@ -5474,10 +5475,19 @@ impl ChatViewPanel {
             Self::jump_to_message_inner(inner, &msg.id);
         }
 
-        // Apply current search filter to the new bubble
+        // Apply active search filter to just this newly inserted bubble (O(1)
+        // instead of re-scanning all 400 bubbles on every append/prepend).
         let query = inner.search_entry.text().to_lowercase();
         if !query.is_empty() {
-            Self::apply_search_filter(inner, &query);
+            let matches = inner
+                .search_texts
+                .borrow()
+                .get(&msg.id)
+                .map(|t| t.contains(&query))
+                .unwrap_or(false);
+            if let Some(b) = inner.bubbles.borrow().get(&msg.id) {
+                b.widget().set_visible(matches);
+            }
         }
 
         Self::scroll_if_at_bottom(inner);
@@ -5616,7 +5626,7 @@ impl ChatViewPanel {
             .insert(msg_id.to_string(), new_text.to_lowercase());
     }
 
-    pub fn show_forward_picker(&self, _chats: Vec<crate::bridge::ChatSummary>) {
+    pub fn show_forward_picker(&self, chats: Vec<crate::bridge::ChatSummary>) {
         let msg_ids: Vec<String> = self.inner.forward_selected.borrow().clone();
         if msg_ids.is_empty() {
             return;
@@ -5631,23 +5641,31 @@ impl ChatViewPanel {
         let bridge = self.inner.bridge.clone();
         let inner_ref = self.inner.clone();
 
-        crate::ui::chat_picker::show_chat_picker(
-            &format!(
-                "Forward {msg_count} message{}",
-                if msg_count > 1 { "s" } else { "" }
-            ),
-            true,
-            parent.as_ref(),
-            move |selected_chat_ids| {
-                for to_chat_id in &selected_chat_ids {
-                    bridge.send_command(crate::bridge::WaCommand::ForwardMessages {
-                        to_chat_id: to_chat_id.clone(),
-                        msg_ids: msg_ids.clone(),
-                    });
-                }
-                ChatViewPanel::exit_forward_mode(&inner_ref);
-            },
+        let title = format!(
+            "Forward {msg_count} message{}",
+            if msg_count > 1 { "s" } else { "" }
         );
+        let on_pick = move |selected_chat_ids: Vec<String>| {
+            for to_chat_id in &selected_chat_ids {
+                bridge.send_command(crate::bridge::WaCommand::ForwardMessages {
+                    to_chat_id: to_chat_id.clone(),
+                    msg_ids: msg_ids.clone(),
+                });
+            }
+            ChatViewPanel::exit_forward_mode(&inner_ref);
+        };
+        if chats.is_empty() {
+            crate::ui::chat_picker::show_chat_picker(&title, true, parent.as_ref(), on_pick);
+        } else {
+            crate::ui::chat_picker::show_chat_picker_with_chats(
+                &title,
+                true,
+                parent.as_ref(),
+                &chats,
+                &[],
+                on_pick,
+            );
+        }
     }
 
     pub fn set_quick_replies(&self, replies: Vec<crate::bridge::QuickReplyData>) {

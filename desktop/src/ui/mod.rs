@@ -13,4 +13,5 @@ pub mod runtime;
 pub mod settings;
 pub mod texture_cache;
 pub mod tray;
+pub mod voice_dictation;
 pub mod window;

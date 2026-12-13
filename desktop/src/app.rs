@@ -561,14 +561,16 @@ impl WhatsAppApp {
                         }
                     }
 
-                    // Yield: let GTK process a paint cycle before the next batch.
-                    // This is safe (no reentrancy) because we yield at the await
-                    // point, not by calling g_main_context_iteration() inline.
-                    glib::timeout_future_with_priority(
-                        glib::Priority::HIGH_IDLE,
-                        std::time::Duration::from_millis(1),
-                    )
-                    .await;
+                    // Only yield for a paint cycle when more events are still
+                    // queued behind this batch; otherwise go straight back to
+                    // awaiting the next event with zero idle timer wakeups.
+                    if !event_rx.is_empty() {
+                        glib::timeout_future_with_priority(
+                            glib::Priority::HIGH_IDLE,
+                            std::time::Duration::from_millis(1),
+                        )
+                        .await;
+                    }
                 }
             });
         });

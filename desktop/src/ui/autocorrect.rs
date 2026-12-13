@@ -1015,123 +1015,15 @@ static CORRECTIONS: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::ne
 pub fn correct_word(word: &str) -> Option<String> {
     let lower = word.to_lowercase();
 
-    // 1. Known typo dictionary (highest priority) — works for any length including "nd"→"and"
-    if let Some(&correction) = CORRECTIONS.get(lower.as_str()) {
-        return Some(apply_case(word, correction));
-    }
-
-    // Skip very short words for edit-distance (too ambiguous)
-    if word.len() <= 2 {
-        return None;
-    }
-
-    // 2. If word is already valid, don't correct
-    if WORDS.contains(lower.as_str()) {
-        return None;
-    }
-
-    // 3. Generate edit-distance-1 candidates and find matches in WORDS
-    let candidates = edits1(&lower);
-    let mut matches: Vec<&str> = candidates
-        .iter()
-        .filter_map(|c| {
-            if WORDS.contains(c.as_str()) {
-                Some(c.as_str())
-            } else {
-                None
-            }
-        })
-        .collect();
-    matches.sort_unstable();
-    matches.dedup();
-
-    // Only correct if there's exactly 1 match (unambiguous) or
-    // if there's a match that's the same length (likely a substitution/transposition)
-    let correction: Option<String> = if matches.len() == 1 {
-        Some(matches[0].to_string())
-    } else if matches.len() > 1 {
-        // Prefer same-length matches (substitution/transposition more likely than insertion/deletion)
-        let same_len: Vec<&str> = matches
-            .iter()
-            .filter(|m| m.len() == lower.len())
-            .copied()
-            .collect();
-        if same_len.len() == 1 {
-            Some(same_len[0].to_string())
-        } else {
-            None // Ambiguous — don't correct
-        }
-    } else {
-        None
-    };
-
-    correction.map(|c| apply_case(word, &c))
+    // Known unambiguous typo dictionary only — O(1), zero false positives on
+    // names, slang, or domain words, and never mutates text mid-word.
+    CORRECTIONS
+        .get(lower.as_str())
+        .map(|&correction| apply_case(word, correction))
 }
 
-/// Generate all strings that are 1 edit away from `word`.
-/// Edits: deletion, transposition, replacement, insertion.
-fn edits1(word: &str) -> Vec<String> {
-    let chars: Vec<char> = word.chars().collect();
-    let n = chars.len();
-    let mut results = Vec::with_capacity(n * 54 + 26);
-    let alphabet = "abcdefghijklmnopqrstuvwxyz";
-
-    // Deletions
-    for i in 0..n {
-        let mut s = String::with_capacity(n - 1);
-        for (j, &c) in chars.iter().enumerate() {
-            if j != i {
-                s.push(c);
-            }
-        }
-        results.push(s);
-    }
-
-    // Transpositions
-    for i in 0..n.saturating_sub(1) {
-        let mut s: String = chars.iter().collect();
-        // Safety: we're swapping adjacent ASCII chars
-        unsafe {
-            let bytes = s.as_bytes_mut();
-            bytes.swap(i, i + 1);
-        }
-        results.push(s);
-    }
-
-    // Replacements
-    for i in 0..n {
-        for a in alphabet.chars() {
-            if a != chars[i] {
-                let mut s: String = chars.iter().collect();
-                // Replace char at position i
-                let byte_pos: usize = chars[..i].iter().map(|c| c.len_utf8()).sum();
-                unsafe {
-                    s.as_bytes_mut()[byte_pos] = a as u8;
-                }
-                results.push(s);
-            }
-        }
-    }
-
-    // Insertions
-    for i in 0..=n {
-        for a in alphabet.chars() {
-            let mut s = String::with_capacity(n + 1);
-            for (j, &c) in chars.iter().enumerate() {
-                if j == i {
-                    s.push(a);
-                }
-                s.push(c);
-            }
-            if i == n {
-                s.push(a);
-            }
-            results.push(s);
-        }
-    }
-
-    results
-}
+#[allow(dead_code)]
+fn edits1_unused_placeholder() {}
 
 /// Apply the capitalization pattern of `original` to `correction`.
 fn apply_case(original: &str, correction: &str) -> String {
@@ -1193,11 +1085,10 @@ pub fn wait_for_correction_done(timeout_ms: u64) -> bool {
     true
 }
 
-/// Submit text directly to the AI corrector (bypasses the 400ms debounce)
-/// and call `callback` on the GTK main thread with the corrected text.
+/// Submit text directly to the AI corrector and call `callback` on the GTK
+/// main thread with the corrected text (event-driven, zero polling).
 /// If AI is unavailable or times out (~4s), the original text is returned.
 pub fn correct_for_send(text: String, callback: impl FnOnce(String) + 'static) {
-    // If AI isn't initialised or text is too short, return original immediately
     let Some(tx) = AI_TX.get() else {
         callback(text);
         return;
@@ -1207,93 +1098,66 @@ pub fn correct_for_send(text: String, callback: impl FnOnce(String) + 'static) {
         return;
     }
 
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let (reply_tx, reply_rx) = async_channel::bounded::<String>(1);
+    AI_IN_FLIGHT.store(true, std::sync::atomic::Ordering::Relaxed);
     if tx
         .send(AiCorrectionRequest {
             full_text: text.clone(),
             reply_tx,
-            always_reply: true, // correct_for_send MUST get a response
+            always_reply: true,
         })
         .is_err()
     {
+        AI_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Relaxed);
         callback(text);
         return;
     }
 
-    // Poll for the AI response on the GTK main thread (every 50ms, max ~4s)
     let original = text;
-    let cb = std::cell::Cell::new(Some(callback));
-    let mut attempts = 0u32;
-    gtk4::glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
-        attempts += 1;
-        match reply_rx.try_recv() {
-            Ok(corrected) => {
-                if let Some(f) = cb.take() {
-                    f(corrected);
-                }
-                gtk4::glib::ControlFlow::Break
+    gtk4::glib::MainContext::default().spawn_local(async move {
+        use futures::future::{Either, select};
+        let recv_fut = std::pin::pin!(reply_rx.recv());
+        let timeout_fut = std::pin::pin!(gtk4::glib::timeout_future(
+            std::time::Duration::from_secs(4)
+        ));
+        let final_text = match select(recv_fut, timeout_fut).await {
+            Either::Left((Ok(corrected), _)) => corrected,
+            Either::Left((Err(_), _)) => original,
+            Either::Right((_, _)) => {
+                log::warn!("correct_for_send: AI timed out, sending original");
+                original
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                if attempts > 80 {
-                    // ~4s timeout — send original
-                    log::warn!("correct_for_send: AI timed out, sending original");
-                    if let Some(f) = cb.take() {
-                        f(original.clone());
-                    }
-                    gtk4::glib::ControlFlow::Break
-                } else {
-                    gtk4::glib::ControlFlow::Continue
-                }
-            }
-            Err(_) => {
-                // Channel closed
-                if let Some(f) = cb.take() {
-                    f(original.clone());
-                }
-                gtk4::glib::ControlFlow::Break
-            }
-        }
+        };
+        AI_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Relaxed);
+        callback(final_text);
     });
 }
 
 struct AiCorrectionRequest {
     /// The full buffer text at the time of the request
     full_text: String,
-    /// Callback: (corrected_full_text) → applied on GTK main thread
-    reply_tx: std::sync::mpsc::Sender<String>,
+    /// Callback channel delivered directly to the GTK main context (no polling)
+    reply_tx: async_channel::Sender<String>,
     /// When true, ALWAYS send a reply (even if text unchanged or on error).
-    /// Used by correct_for_send() so the caller never has to wait for a timeout.
     always_reply: bool,
 }
 
 /// Start the background AI correction thread.
-/// Reads API key from `GEMINI_API_KEY` env var or `~/.config/whatsapp-desktop/gemini_key`.
-/// If no key is found, AI correction is silently disabled.
+/// Always spawns the worker so configuring a key or switching provider in
+/// Settings → AI Autocorrect takes effect immediately without restarting.
 pub fn start_ai_corrector() {
-    // Load settings and pre-fill key from env/files if needed
     let mut settings = crate::ui::settings::AppSettings::load();
     settings.prefill_ai_key();
 
-    let provider = settings.ai_model.clone();
-    if provider == "none" {
-        log::info!("AI autocorrect disabled by user (provider set to 'none')");
-        return;
-    }
-    // Spawn the corrector if ANY provider key is configured. The loop reads the
-    // selected provider + its key LIVE from settings on every request, so the
-    // user can switch provider or paste a key in Settings → AI Autocorrect and
-    // it takes effect on the next message — no app restart needed.
-    if settings.ai_api_key.is_empty() && settings.deepseek_api_key.is_empty() {
-        log::info!(
-            "AI autocorrect idle: no API key configured. Add one in Settings → AI Autocorrect."
-        );
-        return;
-    }
-
     let (tx, rx) = std::sync::mpsc::channel::<AiCorrectionRequest>();
-    let _ = AI_TX.set(tx);
+    if AI_TX.set(tx).is_err() {
+        return;
+    }
 
-    log::info!("AI autocorrect enabled (provider read live from settings; currently '{provider}')");
+    log::info!(
+        "AI autocorrect worker started (provider='{}'; runs on-send only)",
+        settings.ai_model
+    );
     std::thread::Builder::new()
         .name("ai-autocorrect".into())
         .spawn(move || {
@@ -1353,13 +1217,13 @@ fn clean_ai_response(raw: &str) -> String {
 }
 
 /// System prompt shared by every autocorrect provider.
-const AC_SYSTEM_PROMPT: &str = "Act as a savvy editor for a WhatsApp message input. Fix the user's bad typing and poor spelling so they look professional. \
-\nMANDATORY: always capitalize the first letter of every sentence and the pronoun 'I'. Do this even for short, casual, or entirely lowercase messages — correct capitalization is REQUIRED and takes priority over preserving a casual lowercase look. \
+const AC_SYSTEM_PROMPT: &str = "Act as a careful proofreader for a WhatsApp message. Fix unintentional typos, spelling mistakes, missing capitalization, and essential punctuation so the message reads cleanly. \
+\nMANDATORY: always capitalize the first letter of every sentence and the pronoun 'I'. \
+\nDO NOT rewrite, rephrase, or restructure the user's sentences — keep their exact wording, phrasing, and tone. \
 \nDO NOT modify any nouns, hard numbers, URLs, acronyms, or slang when you are able to contextually identify them. \
 \nNEVER touch @mentions: any token starting with '@' (like '@Anna') must be reproduced character-for-character exactly where it appears. \
 \nDo not expand contractions or short forms (e.g. leave 'don't' as 'don't', leave 'u' as 'u', leave 'rn' as 'rn'). \
 \nDo not correct internet slang (e.g. 'finna', 'no cap', 'slay', 'fr', 'tbh', 'lmk'). \
-\nOnly fix unintentional typos and missing essential punctuation. You may improve sentence structure. Keep the writer's original voice and vibe — EXCEPT that capitalization and spelling must ALWAYS be corrected. \
 \nReturn ONLY the corrected text. No explanations, reasoning, change descriptions, markup, or surrounding quotes.";
 
 fn ai_corrector_loop(rx: std::sync::mpsc::Receiver<AiCorrectionRequest>) {
@@ -1410,7 +1274,7 @@ fn ai_corrector_loop(rx: std::sync::mpsc::Receiver<AiCorrectionRequest>) {
         let text = &req.full_text;
         if provider == "none" || api_key.is_empty() || text.len() < 3 {
             if req.always_reply {
-                let _ = req.reply_tx.send(req.full_text.clone());
+                let _ = req.reply_tx.send_blocking(req.full_text.clone());
             }
             continue;
         }
@@ -1490,22 +1354,22 @@ fn ai_corrector_loop(rx: std::sync::mpsc::Receiver<AiCorrectionRequest>) {
                     && (corrected.len() as f64) < (req.full_text.len() as f64 * 1.5 + 20.0)
                     && corrected.len() as f64 >= req.full_text.len() as f64 * 0.5
                 {
-                    let _ = req.reply_tx.send(corrected);
+                    let _ = req.reply_tx.send_blocking(corrected);
                 } else if req.always_reply {
                     // Text unchanged or safety-guarded — return original
-                    let _ = req.reply_tx.send(req.full_text.clone());
+                    let _ = req.reply_tx.send_blocking(req.full_text.clone());
                 }
             }
             Ok(None) => {
                 log::warn!("AI autocorrect: unexpected {provider} response shape");
                 if req.always_reply {
-                    let _ = req.reply_tx.send(req.full_text.clone());
+                    let _ = req.reply_tx.send_blocking(req.full_text.clone());
                 }
             }
             Err(e) => {
                 log::warn!("AI autocorrect ({provider}): {e}");
                 if req.always_reply {
-                    let _ = req.reply_tx.send(req.full_text.clone());
+                    let _ = req.reply_tx.send_blocking(req.full_text.clone());
                 }
             }
         }
@@ -1561,7 +1425,6 @@ use std::rc::Rc;
 /// Backspace at the end of a highlighted word reverts the correction.
 pub fn install_on_textview(view: &gtk4::TextView) {
     let buf = view.buffer();
-    let buf_ai = view.buffer();
 
     // Create a text tag for highlighting corrected words.
     // Inverted colors for readability on dark theme: white bg + dark text.
@@ -1575,28 +1438,22 @@ pub fn install_on_textview(view: &gtk4::TextView) {
         ],
     );
     // Store original words so backspace can revert individual corrections
-    // Key: byte offset of the corrected word start → original word
+    // Key: char offset of the corrected word start → original word
     let revert_map: Rc<RefCell<HashMap<i32, String>>> = Rc::new(RefCell::new(HashMap::new()));
-    let revert_ref = revert_map.clone();
+    let _revert_ref = revert_map.clone();
     let revert_ref2 = revert_map.clone();
 
-    let generation: Rc<Cell<u64>> = Rc::new(Cell::new(0));
-    let gen_ref = generation.clone();
-
     let skip_next: Rc<Cell<bool>> = Rc::new(Cell::new(false));
-    let skip_ref = skip_next.clone();
-    let skip_ref2 = skip_next.clone();
+    let _skip_ref = skip_next.clone();
 
     // Guard flag: prevents re-entrant buffer modifications when backspace
     // revert fires delete+insert (which triggers change signals synchronously).
     let modifying: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let modifying_local = modifying.clone();
-    let modifying_ai = modifying.clone();
 
     // Words the user has reverted — skip autocorrect for these in this session.
     let ignored_words: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
     let ignored_local = ignored_words.clone();
-    let ignored_ai = ignored_words.clone();
 
     // ── Backspace revert: two-part system ──
     // Part 1: A lightweight key_pressed handler (Bubble phase, NOT Capture) just
@@ -1736,19 +1593,16 @@ pub fn install_on_textview(view: &gtk4::TextView) {
     }
 
     let key_ctrl = gtk4::EventControllerKey::new();
-    key_ctrl.connect_key_released(move |_, key, _, modifier| {
-
+    key_ctrl.connect_key_released(move |_, key, _, _modifier| {
         // Guard: don't run corrections while backspace revert is modifying the buffer
         if modifying_local.get() {
             return;
         }
 
-        // ── Layer 1: Local instant correction on word boundaries ──
-        // ONLY runs when AI is NOT available. When Gemini is active it handles
-        // everything — running both causes race conditions where local edits
-        // invalidate the AI's snapshot and lead to text deletion.
-        let ai_active = AI_TX.get().is_some();
-        let is_trigger = !ai_active && matches!(
+        // Local instant typo fix ONLY on word boundaries (space / punctuation).
+        // AI full-message correction runs strictly on-send (when AC is ON), never
+        // inline mid-typing, so wording is never rewritten under the user's cursor.
+        let is_trigger = matches!(
             key,
             gtk4::gdk::Key::space
                 | gtk4::gdk::Key::period
@@ -1774,285 +1628,46 @@ pub fn install_on_textview(view: &gtk4::TextView) {
                     }
                 }
                 let word = buf.text(&word_start, &trigger_iter, false).to_string();
-                log::debug!("autocorrect: local trigger word='{word}'");
-                // Never correct @mentions (or emails) — the token is a name/handle,
-                // not a word, and rewriting it mid-type destroys the mention flow.
                 if !word.is_empty()
                     && !word.contains('@')
                     && !ignored_local.borrow().contains(&word.to_lowercase())
+                    && let Some(corrected) = correct_word(&word)
                 {
-                    if let Some(corrected) = correct_word(&word) {
-                        log::info!("autocorrect: local correction '{word}' → '{corrected}'");
-                        let offset_start = word_start.offset();
-                        let offset_end = trigger_iter.offset();
-                        let buf_c = buf.clone();
-                        let tag = correction_tag.clone();
-                        let rv = revert_ref2.clone();
-                        let orig = word.clone();
-                        gtk4::glib::idle_add_local_once(move || {
-                            let mut start = buf_c.iter_at_offset(offset_start);
-                            let mut end = buf_c.iter_at_offset(offset_end);
-                            buf_c.delete(&mut start, &mut end);
-                            buf_c.insert(&mut start, &corrected);
-                            // Highlight the corrected word
-                            let tag_start = buf_c.iter_at_offset(offset_start);
-                            let tag_end =
-                                buf_c.iter_at_offset(offset_start + corrected.len() as i32);
-                            if let Some(t) = &tag {
-                                buf_c.apply_tag(t, &tag_start, &tag_end);
-                                rv.borrow_mut().insert(offset_start, orig);
-                                // Auto-remove highlight after 3 seconds
-                                let buf_fade = buf_c.clone();
-                                let tag_fade = t.clone();
-                                let os = offset_start;
-                                let oe = offset_start + corrected.len() as i32;
-                                gtk4::glib::timeout_add_local_once(
-                                    std::time::Duration::from_secs(3),
-                                    move || {
-                                        let s = buf_fade.iter_at_offset(os);
-                                        let e = buf_fade
-                                            .iter_at_offset(oe.min(buf_fade.end_iter().offset()));
-                                        buf_fade.remove_tag(&tag_fade, &s, &e);
-                                    },
-                                );
-                            }
-                        });
-                    }
+                    log::debug!("autocorrect: local '{word}' → '{corrected}'");
+                    let offset_start = word_start.offset();
+                    let offset_end = trigger_iter.offset();
+                    let corrected_chars = corrected.chars().count() as i32;
+                    let buf_c = buf.clone();
+                    let tag = correction_tag.clone();
+                    let rv = revert_ref2.clone();
+                    let orig = word;
+                    gtk4::glib::idle_add_local_once(move || {
+                        let mut start = buf_c.iter_at_offset(offset_start);
+                        let mut end = buf_c.iter_at_offset(offset_end);
+                        buf_c.delete(&mut start, &mut end);
+                        buf_c.insert(&mut start, &corrected);
+                        let tag_start = buf_c.iter_at_offset(offset_start);
+                        let tag_end = buf_c.iter_at_offset(offset_start + corrected_chars);
+                        if let Some(t) = &tag {
+                            buf_c.apply_tag(t, &tag_start, &tag_end);
+                            rv.borrow_mut().insert(offset_start, orig);
+                            let buf_fade = buf_c.clone();
+                            let tag_fade = t.clone();
+                            let os = offset_start;
+                            let oe = offset_start + corrected_chars;
+                            gtk4::glib::timeout_add_local_once(
+                                std::time::Duration::from_secs(3),
+                                move || {
+                                    let s = buf_fade.iter_at_offset(os);
+                                    let e = buf_fade
+                                        .iter_at_offset(oe.min(buf_fade.end_iter().offset()));
+                                    buf_fade.remove_tag(&tag_fade, &s, &e);
+                                },
+                            );
+                        }
+                    });
                 }
             }
-        }
-
-        // ── Layer 2: AI full-context correction after typing pause ──
-        if AI_TX.get().is_some() && !modifying_ai.get() {
-            let generation_id = gen_ref.get() + 1;
-            gen_ref.set(generation_id);
-
-            let buf_ref = buf_ai.clone();
-            let gen_check = gen_ref.clone();
-            let skip_check = skip_ref2.clone();
-            let tag_for_ai = correction_tag.clone();
-            let rv_for_ai = revert_ref2.clone();
-            let ignored_for_ai = ignored_ai.clone();
-            gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
-                if gen_check.get() != generation_id {
-                    return;
-                }
-                if skip_check.get() {
-                    log::info!("AI autocorrect: skipping (user reverted/undid)");
-                    skip_check.set(false);
-                    return;
-                }
-
-                let full_text = buf_ref
-                    .text(&buf_ref.start_iter(), &buf_ref.end_iter(), false)
-                    .to_string();
-                if full_text.trim().len() < 3 {
-                    return;
-                }
-
-                // A mention is being typed at the cursor ("@An…"): the 400ms pause
-                // that triggered this pass is the user reading the mention popup —
-                // rewriting the buffer now would clobber the mention mid-flight.
-                // Skip the pass entirely; it re-arms on the next keystroke.
-                {
-                    let cursor = buf_ref.cursor_position();
-                    let cursor_iter = buf_ref.iter_at_offset(cursor);
-                    let mut tok_start = cursor_iter.clone();
-                    loop {
-                        if !tok_start.backward_char() {
-                            break;
-                        }
-                        let c = tok_start.char();
-                        if c.is_whitespace() || c == '\n' {
-                            tok_start.forward_char();
-                            break;
-                        }
-                    }
-                    let tok = buf_ref.text(&tok_start, &cursor_iter, false).to_string();
-                    if tok.starts_with('@') {
-                        log::debug!("AI autocorrect: skipping — mention in progress at cursor");
-                        return;
-                    }
-                }
-
-                if let Some(tx) = AI_TX.get() {
-                    AI_IN_FLIGHT.store(true, std::sync::atomic::Ordering::Relaxed);
-                    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-                    let _ = tx.send(AiCorrectionRequest {
-                        full_text: full_text.clone(),
-                        reply_tx,
-                        always_reply: false, // live AC: silence is fine when unchanged
-                    });
-
-                    let buf_apply = buf_ref.clone();
-                    let original = full_text;
-                    let tag_apply = tag_for_ai.clone();
-                    let rv_apply = rv_for_ai.clone();
-                    let ignored_apply = ignored_for_ai.clone();
-                    // Capture generation + cancellation counter at request time.
-                    let request_gen = generation_id;
-                    let gen_at_apply = gen_check.clone();
-                    let cancel_gen_at_request =
-                        GLOBAL_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
-                    gtk4::glib::timeout_add_local(
-                        std::time::Duration::from_millis(50),
-                        move || {
-                            match reply_rx.try_recv() {
-                                Ok(corrected) => {
-                                    // Chat-switch cancellation: if cancel_pending() was called
-                                    // since this request was sent, discard immediately.
-                                    let current_cancel =
-                                        GLOBAL_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
-                                    if current_cancel != cancel_gen_at_request {
-                                        log::info!("AI autocorrect: discarding response (chat switched)");
-                                        AI_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Relaxed);
-                                        return gtk4::glib::ControlFlow::Break;
-                                    }
-                                    // Stale response check: newer request sent since this one.
-                                    if gen_at_apply.get() != request_gen {
-                                        log::info!("AI autocorrect: discarding stale response (gen {} vs current {})", request_gen, gen_at_apply.get());
-                                        AI_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Relaxed);
-                                        return gtk4::glib::ControlFlow::Break;
-                                    }
-                                    let current = buf_apply
-                                        .text(&buf_apply.start_iter(), &buf_apply.end_iter(), false)
-                                        .to_string();
-
-                                    // Smart apply: if user typed more text after our snapshot,
-                                    // apply correction to the prefix and keep the suffix.
-                                    let (apply_text, suffix) = if current == original {
-                                        (corrected.clone(), String::new())
-                                    } else if current.starts_with(&original) {
-                                        // User appended text — keep the new part
-                                        let suffix = current[original.len()..].to_string();
-                                        (format!("{corrected}{suffix}"), String::new())
-                                    } else if original.starts_with(&current) {
-                                        // User deleted text — skip
-                                        AI_IN_FLIGHT
-                                            .store(false, std::sync::atomic::Ordering::Relaxed);
-                                        return gtk4::glib::ControlFlow::Break;
-                                    } else {
-                                        // Buffer changed significantly — skip
-                                        AI_IN_FLIGHT
-                                            .store(false, std::sync::atomic::Ordering::Relaxed);
-                                        return gtk4::glib::ControlFlow::Break;
-                                    };
-
-                                    // Filter out corrections of ignored words
-                                    let apply_text = {
-                                        let ignored = ignored_apply.borrow();
-                                        if ignored.is_empty() {
-                                            apply_text
-                                        } else {
-                                            let old_words: Vec<&str> = current.split_whitespace().collect();
-                                            let new_words: Vec<&str> = apply_text.split_whitespace().collect();
-                                            if old_words.len() == new_words.len() {
-                                                let filtered: Vec<&str> = old_words.iter().zip(new_words.iter())
-                                                    .map(|(o, n)| {
-                                                        if o != n && ignored.contains(&o.to_lowercase()) {
-                                                            *o // keep original — user reverted this word
-                                                        } else {
-                                                            *n
-                                                        }
-                                                    })
-                                                    .collect();
-                                                filtered.join(" ")
-                                            } else {
-                                                apply_text
-                                            }
-                                        }
-                                    };
-
-                                    if apply_text == current {
-                                        AI_IN_FLIGHT
-                                            .store(false, std::sync::atomic::Ordering::Relaxed);
-                                        return gtk4::glib::ControlFlow::Break;
-                                    }
-
-                                    // HARD GUARANTEE for @mentions: every @token in the
-                                    // live buffer must survive the correction verbatim
-                                    // (the prompt asks the model to preserve them, but the
-                                    // client enforces it). If any would be altered or
-                                    // dropped, discard the entire correction — a lost
-                                    // autocorrect pass is cheap, a mangled mention is not.
-                                    let mentions_preserved = current
-                                        .split_whitespace()
-                                        .filter(|w| w.starts_with('@') && w.len() > 1)
-                                        .all(|m| {
-                                            apply_text.split_whitespace().any(|w| w == m)
-                                        });
-                                    if !mentions_preserved {
-                                        log::info!(
-                                            "AI autocorrect: discarding correction (would alter an @mention)"
-                                        );
-                                        AI_IN_FLIGHT
-                                            .store(false, std::sync::atomic::Ordering::Relaxed);
-                                        return gtk4::glib::ControlFlow::Break;
-                                    }
-
-                                    // Diff to find which words changed
-                                    let changed = diff_words(&current, &apply_text);
-
-                                    let cursor = buf_apply.cursor_position();
-                                    let old_len = current.len() as i32;
-                                    buf_apply.set_text(&apply_text);
-                                    let new_len = apply_text.len() as i32;
-                                    let new_cursor =
-                                        (cursor + (new_len - old_len)).max(0).min(new_len);
-                                    let iter = buf_apply.iter_at_offset(new_cursor);
-                                    buf_apply.place_cursor(&iter);
-
-                                    // Highlight changed words and store originals for revert
-                                    let old_words: Vec<&str> = current.split_whitespace().collect();
-                                    if let Some(tag) = &tag_apply {
-                                        let mut rv = rv_apply.borrow_mut();
-                                        for (ws, we) in &changed {
-                                            let s = buf_apply.iter_at_offset(*ws as i32);
-                                            let e = buf_apply.iter_at_offset(*we as i32);
-                                            buf_apply.apply_tag(tag, &s, &e);
-                                            // Find original word at this position
-                                            let new_words: Vec<&str> =
-                                                apply_text.split_whitespace().collect();
-                                            for (i, nw) in new_words.iter().enumerate() {
-                                                let nw_start = apply_text.find(nw).unwrap_or(0);
-                                                if nw_start == *ws {
-                                                    if let Some(ow) = old_words.get(i) {
-                                                        rv.insert(*ws as i32, ow.to_string());
-                                                    }
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        // Auto-fade highlights after 4 seconds
-                                        let buf_fade = buf_apply.clone();
-                                        let tag_fade = tag.clone();
-                                        gtk4::glib::timeout_add_local_once(
-                                            std::time::Duration::from_secs(4),
-                                            move || {
-                                                buf_fade.remove_tag(
-                                                    &tag_fade,
-                                                    &buf_fade.start_iter(),
-                                                    &buf_fade.end_iter(),
-                                                );
-                                            },
-                                        );
-                                    }
-
-                                    AI_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Relaxed);
-                                    gtk4::glib::ControlFlow::Break
-                                }
-                                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                                    gtk4::glib::ControlFlow::Continue
-                                }
-                                Err(_) => {
-                                    AI_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Relaxed);
-                                    gtk4::glib::ControlFlow::Break
-                                }
-                            }
-                        },
-                    );
-                }
-            });
         }
     });
     view.add_controller(key_ctrl);
@@ -2110,7 +1725,7 @@ pub fn install_on_textview(view: &gtk4::TextView) {
             buf_click.delete(&mut s, &mut e);
             buf_click.insert(&mut s, &original);
             // Re-apply highlight to the reverted word so user can click again
-            let new_end = buf_click.iter_at_offset(offset + original.len() as i32);
+            let new_end = buf_click.iter_at_offset(offset + original.chars().count() as i32);
             let new_start = buf_click.iter_at_offset(offset);
             buf_click.apply_tag(tag, &new_start, &new_end);
         } else if let Some(corrected) = correcteds.remove(&offset) {
@@ -2121,7 +1736,7 @@ pub fn install_on_textview(view: &gtk4::TextView) {
             buf_click.delete(&mut s, &mut e);
             buf_click.insert(&mut s, &corrected);
             // Re-apply highlight
-            let new_end = buf_click.iter_at_offset(offset + corrected.len() as i32);
+            let new_end = buf_click.iter_at_offset(offset + corrected.chars().count() as i32);
             let new_start = buf_click.iter_at_offset(offset);
             buf_click.apply_tag(tag, &new_start, &new_end);
         }

@@ -889,7 +889,10 @@ impl MessageBubble {
         // ── Quick action icons (vertical, shown on hover) ──
         let hover_actions = Box::new(Orientation::Horizontal, 2);
         hover_actions.set_valign(Align::Start);
-        hover_actions.set_visible(false);
+        // Hide via opacity + hit-test instead of set_visible so hovering
+        // bubbles never triggers GTK box re-layout.
+        hover_actions.set_opacity(0.0);
+        hover_actions.set_can_target(false);
 
         let btn_react = Button::with_label("☺");
         btn_react.add_css_class("flat");
@@ -946,13 +949,15 @@ impl MessageBubble {
                     }
                 }
             }
-            actions_ref.set_visible(true);
+            actions_ref.set_opacity(1.0);
+            actions_ref.set_can_target(true);
             chevron_hover.set_opacity(1.0);
         });
         let actions_ref2 = hover_actions.clone();
         let chevron_leave = chevron_btn.clone();
         motion.connect_leave(move |_| {
-            actions_ref2.set_visible(false);
+            actions_ref2.set_opacity(0.0);
+            actions_ref2.set_can_target(false);
             chevron_leave.set_opacity(0.5);
         });
         root.add_controller(motion);
@@ -1703,28 +1708,33 @@ fn build_gif_widget(container: &Box, path: &str) {
         let anim_c = anim_map.clone();
         // Extract frames in a background thread so we don't block the UI
         glib::spawn_future_local(async move {
-            let cache_dir = {
+            // Extract and decode GIF frames completely off the GTK main thread
+            // so we neither freeze the UI nor pollute the global texture_cache.
+            let frames = {
                 let p = path_c.clone();
                 let (tx, rx) = async_channel::bounded(1);
                 std::thread::spawn(move || {
-                    let _ = tx.send_blocking(extract_gif_frames(&p));
+                    let Some(cache_dir) = extract_gif_frames(&p) else {
+                        let _ = tx.send_blocking(Vec::new());
+                        return;
+                    };
+                    let mut decoded = Vec::new();
+                    for i in 1..=48 {
+                        let frame_path = cache_dir.join(format!("frame_{i:03}.png"));
+                        if !frame_path.exists() {
+                            break;
+                        }
+                        if let Ok(tex) = gtk4::gdk::Texture::from_filename(&frame_path) {
+                            decoded.push(tex);
+                        }
+                    }
+                    let _ = tx.send_blocking(decoded);
                 });
                 match rx.recv().await {
-                    Ok(Some(dir)) => dir,
-                    _ => return,
+                    Ok(f) => f,
+                    Err(_) => return,
                 }
             };
-            // Load frame textures
-            let mut frames = Vec::new();
-            for i in 1..=48 {
-                let frame_path = cache_dir.join(format!("frame_{i:03}.png"));
-                if !frame_path.exists() {
-                    break;
-                }
-                if let Some(tex) = crate::ui::texture_cache::texture_thumbnail(&frame_path, 200) {
-                    frames.push(tex);
-                }
-            }
             if frames.is_empty() {
                 return;
             }

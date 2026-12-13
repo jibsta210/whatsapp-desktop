@@ -1,31 +1,29 @@
 //! Process-wide cache for `GdkTexture` objects loaded from disk.
 //!
-//! Without this, every bubble that renders an avatar or thumbnail calls
-//! `gtk4::gdk::Texture::from_filename`, which re-opens the file, re-decodes
-//! the image, and uploads a fresh pixel buffer to the GPU — even when a
-//! group chat shows the same sender's avatar 50 times in a row.
-//!
-//! The cache is keyed by (canonical path, mtime). The mtime check means
-//! that when a fresh avatar lands at the same path the next request reloads
-//! it instead of serving the stale texture. No explicit invalidation is
-//! needed for the common "file was overwritten" case.
-//!
-//! Lives on the GTK main thread (thread_local) — `GdkTexture` is reference
+//! Lives on the GTK main thread (`thread_local`) — `GdkTexture` is reference
 //! counted by the toolkit, so handing out clones is just a pointer bump.
-//! Eviction is approximate-LRU via a monotonic access counter. The important
-//! bound is decoded bytes, not file count: a 12 MP JPEG is only a few MB on
-//! disk but roughly 48 MB once uploaded as an RGBA texture.
+//!
+//! Performance properties:
+//! - Cache hits require **zero filesystem syscalls** (`stat()` is skipped on hits
+//!   because callers invoke [`invalidate`] whenever an avatar/file is overwritten,
+//!   and entries are re-validated at most every 60 seconds).
+//! - Missing paths are negatively cached for 30 seconds so repeated lookups for
+//!   contacts without avatars don't hammer `stat()` on the GTK main thread.
+//! - `MAX_ENTRIES = 1024` keeps small 96px avatars (~36 KB each) resident across
+//!   sidebar + chat + picker without thrashing, bounded by `MAX_DECODED_BYTES`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use gtk4::gdk::Texture;
 use gtk4::prelude::TextureExt;
 
-const MAX_ENTRIES: usize = 256;
+const MAX_ENTRIES: usize = 1024;
 const MAX_DECODED_BYTES: usize = 96 * 1024 * 1024;
+const NEGATIVE_TTL: Duration = Duration::from_secs(30);
+const REVALIDATE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct CacheKey {
@@ -36,12 +34,14 @@ struct CacheKey {
 struct Entry {
     texture: Texture,
     mtime: SystemTime,
+    checked_at: Instant,
     last_used: u64,
     decoded_bytes: usize,
 }
 
 struct Cache {
     map: HashMap<CacheKey, Entry>,
+    negative: HashMap<PathBuf, Instant>,
     decoded_bytes: usize,
     counter: u64,
     hits: u64,
@@ -51,7 +51,8 @@ struct Cache {
 impl Cache {
     fn new() -> Self {
         Self {
-            map: HashMap::new(),
+            map: HashMap::with_capacity(256),
+            negative: HashMap::with_capacity(256),
             decoded_bytes: 0,
             counter: 0,
             hits: 0,
@@ -65,10 +66,9 @@ impl Cache {
             .iter()
             .min_by_key(|(_, e)| e.last_used)
             .map(|(k, _)| k.clone())
+            && let Some(removed) = self.map.remove(&victim)
         {
-            if let Some(removed) = self.map.remove(&victim) {
-                self.decoded_bytes = self.decoded_bytes.saturating_sub(removed.decoded_bytes);
-            }
+            self.decoded_bytes = self.decoded_bytes.saturating_sub(removed.decoded_bytes);
         }
     }
 }
@@ -92,8 +92,6 @@ pub fn texture_thumbnail<P: AsRef<Path>>(path: P, max_dimension: i32) -> Option<
 }
 
 fn load_texture(path: &Path, max_dimension: Option<i32>) -> Option<Texture> {
-    let path: &Path = path.as_ref();
-    let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
     let key = CacheKey {
         path: path.to_path_buf(),
         max_dimension,
@@ -103,69 +101,106 @@ fn load_texture(path: &Path, max_dimension: Option<i32>) -> Option<Texture> {
         let mut c = c.borrow_mut();
         c.counter += 1;
         let counter = c.counter;
+        let now = Instant::now();
 
-        // Hit if we have an entry whose mtime matches the file on disk.
-        let hit = match (c.map.get_mut(&key), mtime) {
-            (Some(e), Some(m)) if e.mtime == m => {
+        // Fast path: positive cache hit with zero filesystem syscalls when
+        // checked recently.
+        if let Some(e) = c.map.get_mut(&key) {
+            if now.duration_since(e.checked_at) < REVALIDATE_INTERVAL {
                 e.last_used = counter;
-                Some(e.texture.clone())
+                let tex = e.texture.clone();
+                c.hits += 1;
+                return Some(tex);
             }
-            _ => None,
-        };
-        if let Some(tex) = hit {
-            c.hits += 1;
-            return Some(tex);
+            // Periodic mtime revalidation
+            let cur_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+            if cur_mtime == Some(e.mtime) {
+                e.checked_at = now;
+                e.last_used = counter;
+                let tex = e.texture.clone();
+                c.hits += 1;
+                return Some(tex);
+            }
+        }
+
+        // Fast path: negative cache hit — file recently did not exist.
+        if let Some(&neg_at) = c.negative.get(path) {
+            if now.duration_since(neg_at) < NEGATIVE_TTL {
+                c.hits += 1;
+                return None;
+            }
+            c.negative.remove(path);
         }
 
         c.misses += 1;
+        let mtime = match std::fs::metadata(path).ok().and_then(|m| m.modified().ok()) {
+            Some(m) => m,
+            None => {
+                if c.negative.len() > 4096 {
+                    c.negative.clear();
+                }
+                c.negative.insert(path.to_path_buf(), now);
+                return None;
+            }
+        };
+
         let texture = match max_dimension {
             Some(max) => {
-                let pixbuf =
-                    gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, max, max, true).ok()?;
+                let Some(pixbuf) =
+                    gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, max, max, true).ok()
+                else {
+                    c.negative.insert(path.to_path_buf(), now);
+                    return None;
+                };
                 Texture::for_pixbuf(&pixbuf)
             }
-            None => Texture::from_filename(path).ok()?,
+            None => match Texture::from_filename(path).ok() {
+                Some(t) => t,
+                None => {
+                    c.negative.insert(path.to_path_buf(), now);
+                    return None;
+                }
+            },
         };
+
         let decoded_bytes = (texture.width().max(0) as usize)
             .saturating_mul(texture.height().max(0) as usize)
             .saturating_mul(4);
-        if let Some(m) = mtime {
-            if let Some(stale) = c.map.remove(&key) {
-                c.decoded_bytes = c.decoded_bytes.saturating_sub(stale.decoded_bytes);
-            }
-            // Huge originals are returned to the caller but not retained by
-            // the process-wide cache. The fullscreen view owns them only for
-            // as long as it is open.
-            if decoded_bytes <= MAX_DECODED_BYTES {
-                c.decoded_bytes = c.decoded_bytes.saturating_add(decoded_bytes);
-                c.map.insert(
-                    key,
-                    Entry {
-                        texture: texture.clone(),
-                        mtime: m,
-                        last_used: counter,
-                        decoded_bytes,
-                    },
-                );
-            }
-            while c.map.len() > MAX_ENTRIES || c.decoded_bytes > MAX_DECODED_BYTES {
-                c.evict_one();
-            }
+        if let Some(stale) = c.map.remove(&key) {
+            c.decoded_bytes = c.decoded_bytes.saturating_sub(stale.decoded_bytes);
+        }
+        if decoded_bytes <= MAX_DECODED_BYTES {
+            c.decoded_bytes = c.decoded_bytes.saturating_add(decoded_bytes);
+            c.map.insert(
+                key,
+                Entry {
+                    texture: texture.clone(),
+                    mtime,
+                    checked_at: now,
+                    last_used: counter,
+                    decoded_bytes,
+                },
+            );
+        }
+        while c.map.len() > MAX_ENTRIES || c.decoded_bytes > MAX_DECODED_BYTES {
+            c.evict_one();
         }
         Some(texture)
     })
 }
 
-/// Drop the entry for `path`, if any. Use this when you know the file
-/// at `path` was just rewritten and you want the next render to pick
-/// up the new content immediately without waiting on the mtime check.
+/// Drop the entry (positive or negative) for `path`, if any. Use this when you
+/// know the file at `path` was just written/overwritten and you want the next
+/// render to pick up the new content immediately.
 pub fn invalidate<P: AsRef<Path>>(path: P) {
+    let target = path.as_ref();
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
+        c.negative.remove(target);
         let keys: Vec<_> = c
             .map
             .keys()
-            .filter(|key| key.path == path.as_ref())
+            .filter(|key| key.path == target)
             .cloned()
             .collect();
         for key in keys {
