@@ -2264,14 +2264,43 @@ async fn handle_command(
             log::info!("gmessages: LoadChat for {conv}");
 
             // Start from on-disk cache so locally-known history (including
-            // anything we sent since the last server fetch) shows up.
-            let mut merged: Vec<IncomingMessage> = crate::ui::runtime::load_messages(&chat_id);
+            // anything we sent since the last server fetch) shows up IMMEDIATELY
+            // without waiting on the Google Messages relay RPC.
+            const GM_HISTORY_RENDER_LIMIT: usize = 50;
+            let cid_load = chat_id.clone();
+            let mut merged: Vec<IncomingMessage> =
+                tokio::task::spawn_blocking(move || crate::ui::runtime::load_messages(&cid_load))
+                    .await
+                    .unwrap_or_default();
+            merged.sort_by_key(|m| m.timestamp);
             log::debug!(
                 "gmessages: LoadChat starting with {} cached messages",
                 merged.len()
             );
+            let sent_cache = !merged.is_empty();
+            if sent_cache {
+                // Render only the newest 50 messages (matching WhatsApp's
+                // CHAT_HISTORY_RENDER_LIMIT); older messages paginate on scroll-up
+                // via LoadOlderMessages. Sending all 1,500+ messages froze GTK
+                // for 4–6 seconds on every chat switch.
+                let start = merged.len().saturating_sub(GM_HISTORY_RENDER_LIMIT);
+                let initial_page = merged[start..].to_vec();
+                log::info!(
+                    "gmessages: LoadChat emitting {} of {} cached messages immediately",
+                    initial_page.len(),
+                    merged.len()
+                );
+                let _ = event_tx
+                    .send(WaEvent::HistoryMessages {
+                        chat_id: chat_id.clone(),
+                        chat_name: chat_name.clone(),
+                        messages: initial_page,
+                    })
+                    .await;
+            }
             let mut have: std::collections::HashSet<String> =
                 merged.iter().map(|m| m.id.clone()).collect();
+            let mut newly_fetched: Vec<IncomingMessage> = Vec::new();
 
             match client.fetch_messages(conv, 100).await {
                 Ok(resp) => {
@@ -2364,35 +2393,55 @@ async fn handle_command(
                                     })
                                     .await;
                             }
+                            newly_fetched.push(im.clone());
                             merged.push(im);
                         }
                     }
-                    // Persist the merged set so future restarts see the same
-                    // ordering. Scoped to SMS — a WhatsApp save for this
-                    // (possibly merged) chat must not be able to drop it.
-                    crate::ui::runtime::save_messages_scoped(
-                        &chat_id,
-                        crate::bridge::MessageSource::GoogleMessages,
-                        &merged,
-                    );
+                    // Persist only when new messages arrived from server.
+                    if !newly_fetched.is_empty() {
+                        merged.sort_by_key(|m| m.timestamp);
+                        crate::ui::runtime::save_messages_scoped(
+                            &chat_id,
+                            crate::bridge::MessageSource::GoogleMessages,
+                            &merged,
+                        );
+                    }
                 }
                 Err(e) => {
                     log::warn!("gmessages: fetch_messages failed (using disk cache only): {e}")
                 }
             }
 
-            merged.sort_by_key(|m| m.timestamp);
-            log::info!(
-                "gmessages: LoadChat returning {} messages (disk + server merged)",
-                merged.len()
-            );
-            let _ = event_tx
-                .send(WaEvent::HistoryMessages {
-                    chat_id,
-                    chat_name,
-                    messages: merged,
-                })
-                .await;
+            if sent_cache {
+                // Initial 50 cached messages are already on screen; only push
+                // genuinely new messages discovered on the server.
+                if !newly_fetched.is_empty() {
+                    newly_fetched.sort_by_key(|m| m.timestamp);
+                    log::info!(
+                        "gmessages: LoadChat appending {} newly fetched message(s) for {chat_id}",
+                        newly_fetched.len()
+                    );
+                    for im in newly_fetched {
+                        let _ = event_tx.send(WaEvent::MessageReceived(Box::new(im))).await;
+                    }
+                }
+            } else {
+                merged.sort_by_key(|m| m.timestamp);
+                let start = merged.len().saturating_sub(GM_HISTORY_RENDER_LIMIT);
+                let page = merged[start..].to_vec();
+                log::info!(
+                    "gmessages: LoadChat returning {} of {} messages (cold cache)",
+                    page.len(),
+                    merged.len()
+                );
+                let _ = event_tx
+                    .send(WaEvent::HistoryMessages {
+                        chat_id,
+                        chat_name,
+                        messages: page,
+                    })
+                    .await;
+            }
         }
         WaCommand::MarkRead { chat_id } => {
             // Resolve `chat_id` to a gm conversation_id. Two cases:
