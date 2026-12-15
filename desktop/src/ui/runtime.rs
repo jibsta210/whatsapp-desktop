@@ -1029,8 +1029,18 @@ pub fn save_messages_scoped(
         }
     }
     // Stable sort interleaves the two streams by time while preserving
-    // each stream's internal order for equal timestamps.
-    result.sort_by_key(|m| m.timestamp);
+    // each stream's internal order for equal timestamps. Normalize any
+    // legacy millisecond/microsecond timestamps so mixed units never scramble
+    // chronological order.
+    result.sort_by_key(|m| {
+        if m.timestamp >= 10_000_000_000_000 {
+            m.timestamp / 1_000_000
+        } else if m.timestamp >= 10_000_000_000 {
+            m.timestamp / 1_000
+        } else {
+            m.timestamp
+        }
+    });
 
     write_bin_path(&path, &result);
 }

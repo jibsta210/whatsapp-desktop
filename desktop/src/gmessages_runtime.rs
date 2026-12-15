@@ -2272,11 +2272,23 @@ async fn handle_command(
                 tokio::task::spawn_blocking(move || crate::ui::runtime::load_messages(&cid_load))
                     .await
                     .unwrap_or_default();
+            // Legacy cached gm messages may have millisecond/microsecond
+            // timestamps; normalize them to Unix seconds before sorting so
+            // old ms-stamped messages never sort after newer second-stamped
+            // messages and push today's messages out of the initial page.
+            let mut normalized_any = false;
+            for m in &mut merged {
+                if m.timestamp >= 10_000_000_000 {
+                    m.timestamp = gm_timestamp_to_unix_s(m.timestamp);
+                    normalized_any = true;
+                }
+            }
             merged.sort_by_key(|m| m.timestamp);
             log::debug!(
                 "gmessages: LoadChat starting with {} cached messages",
                 merged.len()
             );
+            let last_cached_ts = merged.last().map(|m| m.timestamp).unwrap_or(0);
             let sent_cache = !merged.is_empty();
             if sent_cache {
                 // Render only the newest 50 messages (matching WhatsApp's
@@ -2298,8 +2310,21 @@ async fn handle_command(
                     })
                     .await;
             }
+            // Track both the `gm:`-prefixed id and the stripped raw server id:
+            // cached messages store `gm:<id>` while server responses carry raw
+            // `<id>`. Checking only raw `<id>` against prefixed entries missed
+            // every single cached message, causing all 100 server messages to
+            // be treated as "newly fetched" and appended at the bottom (pushing
+            // older messages below today's already-rendered bubbles).
             let mut have: std::collections::HashSet<String> =
-                merged.iter().map(|m| m.id.clone()).collect();
+                std::collections::HashSet::with_capacity(merged.len() * 2);
+            for m in &merged {
+                have.insert(m.id.clone());
+                let stripped = strip_prefix(&m.id);
+                if stripped != m.id {
+                    have.insert(stripped.to_string());
+                }
+            }
             let mut newly_fetched: Vec<IncomingMessage> = Vec::new();
 
             match client.fetch_messages(conv, 100).await {
@@ -2356,11 +2381,17 @@ async fn handle_command(
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
                     for m in resp.messages.iter().rev() {
-                        if have.contains(&m.message_id) {
+                        if !m.message_id.is_empty() && have.contains(&m.message_id) {
                             continue;
                         }
                         if let Some(im) = message_to_incoming(m) {
+                            if have.contains(&im.id) {
+                                continue;
+                            }
                             have.insert(im.id.clone());
+                            if !m.message_id.is_empty() {
+                                have.insert(m.message_id.clone());
+                            }
                             // First sighting of this message, and it never came
                             // through live push — scan it here or the code is
                             // lost. Age-gated so opening a chat can't resurrect
@@ -2397,8 +2428,9 @@ async fn handle_command(
                             merged.push(im);
                         }
                     }
-                    // Persist only when new messages arrived from server.
-                    if !newly_fetched.is_empty() {
+                    // Persist when new messages arrived from server or when
+                    // legacy ms timestamps were normalized.
+                    if !newly_fetched.is_empty() || normalized_any {
                         merged.sort_by_key(|m| m.timestamp);
                         crate::ui::runtime::save_messages_scoped(
                             &chat_id,
@@ -2413,8 +2445,11 @@ async fn handle_command(
             }
 
             if sent_cache {
-                // Initial 50 cached messages are already on screen; only push
-                // genuinely new messages discovered on the server.
+                // Initial 50 cached messages are already on screen; only append
+                // genuinely NEWER messages (>= last_cached_ts) to the bottom of
+                // the open view. Older gaps discovered on the server were
+                // persisted above and will appear in order on scroll-up.
+                newly_fetched.retain(|m| m.timestamp >= last_cached_ts);
                 if !newly_fetched.is_empty() {
                     newly_fetched.sort_by_key(|m| m.timestamp);
                     log::info!(
