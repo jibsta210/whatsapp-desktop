@@ -44,15 +44,17 @@ pub async fn spawn(client: Client) -> Result<()> {
     }
 
     let connected = Arc::new(AtomicBool::new(false));
+    let reconnect = Arc::new(tokio::sync::Notify::new());
     let coordinator = client.clone();
     tokio::spawn(async move {
         let long_poll = {
             let client = client.clone();
             let connected = connected.clone();
+            let reconnect = reconnect.clone();
             let mut shutdown = client.inner.shutdown.subscribe();
             async move {
                 let result = tokio::select! {
-                    r = run_long_poll(client.clone(), connected) => r,
+                    r = run_long_poll(client.clone(), connected, reconnect) => r,
                     _ = shutdown.recv() => Ok(()),
                 };
                 if let Err(e) = result {
@@ -92,43 +94,45 @@ pub async fn spawn(client: Client) -> Result<()> {
             }
         };
 
-        // Proactive token-refresh task. Runs every 15 minutes regardless of
-        // long-poll state. Also detects laptop suspend/resume by comparing
-        // wall-clock between ticks: if the gap is much longer than the sleep
-        // duration (system was suspended), force-refresh the tachyon token
-        // immediately so we don't get revoked while sleeping.
+        // Proactive token-refresh + suspend/resume watchdog. Checks wall-clock
+        // every 30s so a laptop wake is detected promptly; refreshes the
+        // tachyon token every 15 minutes or immediately on suspend resume.
+        // On suspend resume, nudges `reconnect` (NOT `shutdown` — sending
+        // `shutdown` previously killed all four tasks permanently!).
         let token_refresh = {
             let client = client.clone();
+            let reconnect = reconnect.clone();
             let mut shutdown = client.inner.shutdown.subscribe();
             async move {
-                const TICK: Duration = Duration::from_secs(15 * 60);
-                const SUSPEND_THRESHOLD: Duration = Duration::from_secs(60); // wake jump > tick + this = suspended
+                const POLL_TICK: Duration = Duration::from_secs(30);
+                const REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+                const SUSPEND_THRESHOLD: Duration = Duration::from_secs(60);
                 let mut last_wall = std::time::SystemTime::now();
+                let mut last_refresh = std::time::Instant::now();
                 loop {
                     tokio::select! {
-                        _ = sleep(TICK) => {
+                        _ = sleep(POLL_TICK) => {
                             let now = std::time::SystemTime::now();
-                            let elapsed = now.duration_since(last_wall).unwrap_or(TICK);
+                            let elapsed = now.duration_since(last_wall).unwrap_or(POLL_TICK);
                             last_wall = now;
-                            let suspended = elapsed > TICK + SUSPEND_THRESHOLD;
+                            let suspended = elapsed > POLL_TICK + SUSPEND_THRESHOLD;
                             if suspended {
                                 log::warn!(
-                                    "gmessages: detected wall-clock jump of {}s (likely suspend resume); force-refreshing auth",
+                                    "gmessages: detected wall-clock jump of {}s (likely suspend resume); forcing reconnect & auth refresh",
                                     elapsed.as_secs()
                                 );
-                            } else {
-                                log::trace!("gmessages: periodic auth refresh tick");
+                                // Always nudge the long-poll to drop any dead
+                                // pre-suspend socket and reopen cleanly (with
+                                // built-in retry/backoff if Wi-Fi isn't up yet).
+                                reconnect.notify_one();
                             }
-                            if let Err(e) = crate::session::refresh_auth_token(&client).await {
-                                log::warn!("background auth refresh failed: {e}");
-                                // If suspended-and-failed, the long-poll's
-                                // current connection is almost certainly dead.
-                                // Trigger an explicit reconnect by emitting
-                                // shutdown, which the run_long_poll loop
-                                // catches → re-enters its outer loop → opens
-                                // a fresh ReceiveMessages stream.
-                                if suspended {
-                                    let _ = client.inner.shutdown.send(());
+                            if suspended || last_refresh.elapsed() >= REFRESH_INTERVAL {
+                                last_refresh = std::time::Instant::now();
+                                if !suspended {
+                                    log::trace!("gmessages: periodic auth refresh tick");
+                                }
+                                if let Err(e) = crate::session::refresh_auth_token(&client).await {
+                                    log::warn!("background auth refresh failed: {e}");
                                 }
                             }
                         }
@@ -145,7 +149,11 @@ pub async fn spawn(client: Client) -> Result<()> {
     Ok(())
 }
 
-async fn run_long_poll(client: Client, connected: Arc<AtomicBool>) -> Result<()> {
+async fn run_long_poll(
+    client: Client,
+    connected: Arc<AtomicBool>,
+    reconnect: Arc<tokio::sync::Notify>,
+) -> Result<()> {
     let mut error_count = 0u32;
     let mut shutdown = client.inner.shutdown.subscribe();
 
@@ -272,7 +280,7 @@ async fn run_long_poll(client: Client, connected: Arc<AtomicBool>) -> Result<()>
         client.emit(Event::Ready);
 
         // Stream the body.
-        match read_stream(&client, resp, &mut shutdown).await {
+        match read_stream(&client, resp, &mut shutdown, &reconnect).await {
             Ok(()) => log::info!("long-poll stream closed cleanly; reconnecting"),
             Err(e) => log::warn!("long-poll stream ended with error: {e}"),
         }
@@ -300,13 +308,14 @@ async fn read_stream(
     client: &Client,
     resp: reqwest::Response,
     shutdown: &mut broadcast::Receiver<()>,
+    reconnect: &tokio::sync::Notify,
 ) -> Result<()> {
     let mut stream = resp.bytes_stream();
 
     // Step 1: pull bytes until we have at least the opening `[[`.
     let mut prelude: Vec<u8> = Vec::with_capacity(8);
     while prelude.len() < 2 {
-        let chunk = next_chunk(&mut stream, shutdown).await?;
+        let chunk = next_chunk(&mut stream, shutdown, reconnect).await?;
         let chunk = match chunk {
             Some(c) => c,
             None => {
@@ -360,7 +369,7 @@ async fn read_stream(
             }
         }
 
-        let chunk = next_chunk(&mut stream, shutdown).await?;
+        let chunk = next_chunk(&mut stream, shutdown, reconnect).await?;
         match chunk {
             Some(c) => {
                 log::trace!(
@@ -439,6 +448,7 @@ fn find_first_value_end(buf: &[u8]) -> Option<usize> {
 async fn next_chunk(
     stream: &mut (impl futures::Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Unpin),
     shutdown: &mut broadcast::Receiver<()>,
+    reconnect: &tokio::sync::Notify,
 ) -> Result<Option<Bytes>> {
     tokio::select! {
         next = stream.next() => match next {
@@ -447,6 +457,10 @@ async fn next_chunk(
             None => Ok(None),
         },
         _ = shutdown.recv() => Ok(None),
+        _ = reconnect.notified() => {
+            log::info!("long-poll: reconnect requested; reopening ReceiveMessages stream");
+            Ok(None)
+        }
     }
 }
 
