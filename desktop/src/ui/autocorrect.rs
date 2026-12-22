@@ -1217,14 +1217,14 @@ fn clean_ai_response(raw: &str) -> String {
 }
 
 /// System prompt shared by every autocorrect provider.
-const AC_SYSTEM_PROMPT: &str = "Act as a careful proofreader for a WhatsApp message. Fix unintentional typos, spelling mistakes, missing capitalization, and essential punctuation so the message reads cleanly. \
-\nMANDATORY: always capitalize the first letter of every sentence and the pronoun 'I'. \
-\nDO NOT rewrite, rephrase, or restructure the user's sentences — keep their exact wording, phrasing, and tone. \
-\nDO NOT modify any nouns, hard numbers, URLs, acronyms, or slang when you are able to contextually identify them. \
-\nNEVER touch @mentions: any token starting with '@' (like '@Anna') must be reproduced character-for-character exactly where it appears. \
-\nDo not expand contractions or short forms (e.g. leave 'don't' as 'don't', leave 'u' as 'u', leave 'rn' as 'rn'). \
-\nDo not correct internet slang (e.g. 'finna', 'no cap', 'slay', 'fr', 'tbh', 'lmk'). \
-\nReturn ONLY the corrected text. No explanations, reasoning, change descriptions, markup, or surrounding quotes.";
+const AC_SYSTEM_PROMPT: &str = "You are an autocorrect engine for a WhatsApp message.\n\
+Fix EVERY typo, spelling mistake, doubled or missing letter, transposed letter, fat-fingered word, missing apostrophe (e.g. dont -> don't, im -> I'm), missing capitalization (first letter of every sentence and pronoun 'I'), and basic punctuation so the message reads cleanly.\n\
+\n\
+Rules:\n\
+- Fix all misspelled or garbled words using sentence context, even heavy typos (e.g. \"teh\" -> \"the\", \"wrok\" -> \"work\", \"tmooorw\" -> \"tomorrow\").\n\
+- Keep the user's original meaning, phrasing, and casual tone — do not rewrite into a different sentence or add new ideas.\n\
+- Preserve @mentions (e.g. @Anna) character-for-character, URLs, numbers, proper nouns (capitalize them properly), acronyms, and intentional internet slang (lol, btw, kk, rn, tbh, lmk, u, fr).\n\
+- Return ONLY the corrected message text. No quotes, no explanations, no commentary.";
 
 fn ai_corrector_loop(rx: std::sync::mpsc::Receiver<AiCorrectionRequest>) {
     log::info!("AI corrector thread started, waiting for requests...");
