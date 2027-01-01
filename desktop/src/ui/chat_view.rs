@@ -6321,12 +6321,14 @@ impl ChatViewPanel {
         &self,
         chat_id: &str,
         members: Vec<crate::bridge::GroupMember>,
-        i_am_admin: bool,
+        i_am_admin: Option<bool>,
     ) {
-        self.inner
-            .group_admin_chats
-            .borrow_mut()
-            .insert(chat_id.to_string(), i_am_admin);
+        if let Some(admin) = i_am_admin {
+            self.inner
+                .group_admin_chats
+                .borrow_mut()
+                .insert(chat_id.to_string(), admin);
+        }
         let is_current = self
             .inner
             .current_chat_id

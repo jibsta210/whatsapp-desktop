@@ -1559,7 +1559,7 @@ impl MainWindow {
                 inner.chat_view.show_forward_picker(chats);
             }
             WaEvent::GroupMembers { chat_id, members } => {
-                inner.chat_view.set_group_members(&chat_id, members);
+                inner.chat_view.set_group_members(&chat_id, members, None);
             }
             WaEvent::QuickRepliesSynced { replies } => {
                 inner.chat_view.set_quick_replies(replies);
@@ -1598,7 +1598,7 @@ impl MainWindow {
                 // Also update header subtitle with participant names + admin status
                 inner
                     .chat_view
-                    .set_group_members(&chat_id, participants.clone(), i_am_admin);
+                    .set_group_members(&chat_id, participants.clone(), Some(i_am_admin));
             }
             WaEvent::GroupInviteLink { chat_id, link } => {
                 inner.profile_panel.set_invite_link(&chat_id, &link);
