@@ -206,8 +206,9 @@ struct ChatViewInner {
     forward_bar: Box,
     forward_count_label: Label,
     input_bar: Box,
-    // @ mentions
+    // @ mentions + group admin cache
     group_members: RefCell<Vec<crate::bridge::GroupMember>>,
+    group_admin_chats: RefCell<HashMap<String, bool>>,
     mention_popover: gtk4::Popover,
     mention_list: ListBox,
     pending_mentions: RefCell<Vec<String>>,
@@ -1189,6 +1190,7 @@ impl ChatViewPanel {
             forward_count_label,
             input_bar,
             group_members: RefCell::new(Vec::new()),
+            group_admin_chats: RefCell::new(HashMap::new()),
             mention_popover,
             mention_list,
             pending_mentions: RefCell::new(Vec::new()),
@@ -4199,6 +4201,15 @@ impl ChatViewPanel {
         // Clear group subtitle — it'll be set when GroupMembers arrives
         self.inner.header_subtitle.set_text("");
         self.inner.header_subtitle.set_visible(false);
+        // Fetch group metadata once per group so we know admin status (for
+        // admin "Delete for everyone") and participant names immediately.
+        if chat_id.ends_with("@g.us")
+            && !self.inner.group_admin_chats.borrow().contains_key(&chat_id)
+        {
+            self.inner.bridge.send_command(WaCommand::GetGroupInfo {
+                chat_id: chat_id.clone(),
+            });
+        }
 
         // ── Restore draft for incoming chat ──
         let draft = self
@@ -6306,7 +6317,16 @@ impl ChatViewPanel {
         Self::maybe_render_picker_results(&self.inner, PickerSearchKind::Sticker);
     }
 
-    pub fn set_group_members(&self, chat_id: &str, members: Vec<crate::bridge::GroupMember>) {
+    pub fn set_group_members(
+        &self,
+        chat_id: &str,
+        members: Vec<crate::bridge::GroupMember>,
+        i_am_admin: bool,
+    ) {
+        self.inner
+            .group_admin_chats
+            .borrow_mut()
+            .insert(chat_id.to_string(), i_am_admin);
         let is_current = self
             .inner
             .current_chat_id
@@ -7680,17 +7700,34 @@ fn show_message_menu(
         });
         vbox.append(&btn);
 
-        // Delete for everyone (own messages only)
-        if msg.is_from_me {
+        // Delete for everyone (own messages, or any member's message in a group
+        // where we are an admin — WhatsApp admin revoke)
+        let is_group_admin = inner.current_chat_id.borrow().as_deref().is_some_and(|cid| {
+            cid.ends_with("@g.us")
+                && inner
+                    .group_admin_chats
+                    .borrow()
+                    .get(cid)
+                    .copied()
+                    .unwrap_or(false)
+        });
+        let can_admin_delete = !msg.is_from_me && is_group_admin && !msg.sender_id.is_empty();
+        if msg.is_from_me || can_admin_delete {
             let btn = menu_btn!("Delete for everyone");
             let inner_c = inner.clone();
             let msg_id = msg.id.clone();
+            let admin_sender_jid = if can_admin_delete {
+                Some(msg.sender_id.clone())
+            } else {
+                None
+            };
             let pop = popover.clone();
             btn.connect_clicked(move |_| {
                 if let Some(cid) = inner_c.current_chat_id.borrow().clone() {
                     inner_c.bridge.send_command(WaCommand::DeleteForEveryone {
                         chat_id: cid,
                         msg_id: msg_id.clone(),
+                        admin_sender_jid: admin_sender_jid.clone(),
                     });
                 }
                 pop.popdown();

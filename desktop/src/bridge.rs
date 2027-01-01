@@ -365,6 +365,9 @@ pub enum WaCommand {
     DeleteForEveryone {
         chat_id: String,
         msg_id: String,
+        /// When a group admin deletes another member's message, carries that
+        /// member's JID so the runtime sends an admin revoke stanza.
+        admin_sender_jid: Option<String>,
     },
     LoadChat {
         chat_id: String,

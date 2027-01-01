@@ -1595,10 +1595,10 @@ impl MainWindow {
                     &participants,
                     i_am_admin,
                 );
-                // Also update header subtitle with participant names
+                // Also update header subtitle with participant names + admin status
                 inner
                     .chat_view
-                    .set_group_members(&chat_id, participants.clone());
+                    .set_group_members(&chat_id, participants.clone(), i_am_admin);
             }
             WaEvent::GroupInviteLink { chat_id, link } => {
                 inner.profile_panel.set_invite_link(&chat_id, &link);

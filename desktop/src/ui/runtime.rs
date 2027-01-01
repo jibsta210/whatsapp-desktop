@@ -6100,11 +6100,24 @@ async fn handle_command(
             log::info!("Forward {original_msg_id} → {to_chat_id} (not yet implemented)");
         }
 
-        WaCommand::DeleteForEveryone { chat_id, msg_id } => {
+        WaCommand::DeleteForEveryone {
+            chat_id,
+            msg_id,
+            admin_sender_jid,
+        } => {
             let jid: Jid = chat_id.parse()?;
-            log::info!("DeleteForEveryone: chat={chat_id} msg={msg_id}");
+            let revoke_type = if let Some(sender_str) = admin_sender_jid {
+                let original_sender: Jid = sender_str.parse()?;
+                log::info!(
+                    "DeleteForEveryone (admin): chat={chat_id} msg={msg_id} sender={original_sender}"
+                );
+                RevokeType::Admin { original_sender }
+            } else {
+                log::info!("DeleteForEveryone: chat={chat_id} msg={msg_id}");
+                RevokeType::Sender
+            };
             match client
-                .revoke_message(jid, msg_id.clone(), RevokeType::Sender)
+                .revoke_message(jid, msg_id.clone(), revoke_type)
                 .await
             {
                 Ok(_) => {
@@ -8091,24 +8104,35 @@ async fn handle_command(
                     } else {
                         own_pn_raw.clone()
                     };
-                    // Also extract just the phone number for flexible matching
+                    // Also extract just the phone number + own LID for flexible matching
+                    // (LID-addressed groups may list participants only by @lid JID).
                     let own_number = own_pn.split('@').next().unwrap_or("").to_string();
+                    let own_lid = client
+                        .get_lid()
+                        .await
+                        .map(|j| j.to_non_ad().to_string())
+                        .unwrap_or_default();
+                    let own_lid_user = own_lid.split('@').next().unwrap_or("").to_string();
                     let i_am_admin = meta.participants.iter().any(|p| {
                         if !p.is_admin() {
                             return false;
                         }
                         let pstr = p.jid.to_string();
+                        let puser = p.jid.user.as_str();
                         let pphone = p.phone_number.as_ref().map(|j| j.to_string());
                         pstr == own_pn
                             || pphone.as_deref() == Some(&own_pn)
-                            || pstr.starts_with(&own_number)
-                            || pphone
-                                .as_ref()
-                                .map(|pp| pp.starts_with(&own_number))
-                                .unwrap_or(false)
+                            || (!own_number.is_empty()
+                                && (puser == own_number
+                                    || pstr.starts_with(&own_number)
+                                    || pphone
+                                        .as_ref()
+                                        .is_some_and(|pp| pp.starts_with(&own_number))))
+                            || (!own_lid.is_empty()
+                                && (pstr == own_lid || puser == own_lid_user))
                     });
                     log::info!(
-                        "Group admin check: own_pn={own_pn} own_number={own_number} i_am_admin={i_am_admin}"
+                        "Group admin check: own_pn={own_pn} own_lid={own_lid} i_am_admin={i_am_admin}"
                     );
                     // Update chat name in sidebar
                     if !meta.subject.is_empty() {
