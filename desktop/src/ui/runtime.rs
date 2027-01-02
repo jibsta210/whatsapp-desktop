@@ -5379,11 +5379,13 @@ async fn handle_wa_event(
                         })
                         .collect();
 
+                    let i_am_admin = compute_i_am_admin(&c, &cid, &meta).await;
                     // Send initial (partially resolved) list immediately
                     let _ = t
                         .send(WaEvent::GroupMembers {
                             chat_id: cid.clone(),
                             members: members.clone(),
+                            i_am_admin,
                         })
                         .await;
 
@@ -5448,6 +5450,7 @@ async fn handle_wa_event(
                                     .send(WaEvent::GroupMembers {
                                         chat_id: cid,
                                         members,
+                                        i_am_admin,
                                     })
                                     .await;
                             }
@@ -7692,7 +7695,14 @@ async fn handle_command(
                             }
                         })
                         .collect();
-                    let _ = tx.send(WaEvent::GroupMembers { chat_id, members }).await;
+                    let i_am_admin = compute_i_am_admin(&client, &chat_id, &meta).await;
+                    let _ = tx
+                        .send(WaEvent::GroupMembers {
+                            chat_id,
+                            members,
+                            i_am_admin,
+                        })
+                        .await;
                 }
                 Err(e) => log::warn!("GetGroupMembers failed: {e:#}"),
             }
@@ -8087,53 +8097,7 @@ async fn handle_command(
                             }
                         })
                         .collect();
-                    // Check if current user is admin
-                    // get_pn() returns JID with device suffix (e.g. 1234567890:82@s.whatsapp.net)
-                    // Strip the device part to match participant JIDs (1234567890@s.whatsapp.net)
-                    let own_pn_raw = client
-                        .get_pn()
-                        .await
-                        .map(|j| j.to_string())
-                        .unwrap_or_default();
-                    let own_pn = if let Some(pos) = own_pn_raw.find(':') {
-                        format!(
-                            "{}{}",
-                            &own_pn_raw[..pos],
-                            &own_pn_raw[own_pn_raw.find('@').unwrap_or(own_pn_raw.len())..]
-                        )
-                    } else {
-                        own_pn_raw.clone()
-                    };
-                    // Also extract just the phone number + own LID for flexible matching
-                    // (LID-addressed groups may list participants only by @lid JID).
-                    let own_number = own_pn.split('@').next().unwrap_or("").to_string();
-                    let own_lid = client
-                        .get_lid()
-                        .await
-                        .map(|j| j.to_non_ad().to_string())
-                        .unwrap_or_default();
-                    let own_lid_user = own_lid.split('@').next().unwrap_or("").to_string();
-                    let i_am_admin = meta.participants.iter().any(|p| {
-                        if !p.is_admin() {
-                            return false;
-                        }
-                        let pstr = p.jid.to_string();
-                        let puser = p.jid.user.as_str();
-                        let pphone = p.phone_number.as_ref().map(|j| j.to_string());
-                        pstr == own_pn
-                            || pphone.as_deref() == Some(&own_pn)
-                            || (!own_number.is_empty()
-                                && (puser == own_number
-                                    || pstr.starts_with(&own_number)
-                                    || pphone
-                                        .as_ref()
-                                        .is_some_and(|pp| pp.starts_with(&own_number))))
-                            || (!own_lid.is_empty()
-                                && (pstr == own_lid || puser == own_lid_user))
-                    });
-                    log::info!(
-                        "Group admin check: own_pn={own_pn} own_lid={own_lid} i_am_admin={i_am_admin}"
-                    );
+                    let i_am_admin = compute_i_am_admin(&client, &chat_id, &meta).await;
                     // Update chat name in sidebar
                     if !meta.subject.is_empty() {
                         let _ = tx
@@ -9117,7 +9081,14 @@ async fn handle_command(
                                 }
                             })
                             .collect();
-                        let _ = tx.send(WaEvent::GroupMembers { chat_id, members }).await;
+                        let i_am_admin = compute_i_am_admin(&client, &chat_id, &meta).await;
+                    let _ = tx
+                        .send(WaEvent::GroupMembers {
+                            chat_id,
+                            members,
+                            i_am_admin,
+                        })
+                        .await;
                     }
                 }
                 Err(e) => {
@@ -9170,7 +9141,14 @@ async fn handle_command(
                                 }
                             })
                             .collect();
-                        let _ = tx.send(WaEvent::GroupMembers { chat_id, members }).await;
+                        let i_am_admin = compute_i_am_admin(&client, &chat_id, &meta).await;
+                    let _ = tx
+                        .send(WaEvent::GroupMembers {
+                            chat_id,
+                            members,
+                            i_am_admin,
+                        })
+                        .await;
                     }
                 }
                 Err(e) => {
@@ -12006,4 +11984,102 @@ pub fn display_name_for_jid_global(jid: &str) -> String {
         return display_name_from_jid(&phone_jid);
     }
     display_name_from_jid(jid)
+}
+
+fn jid_matches_self(
+    jid: &Jid,
+    phone_number: Option<&Jid>,
+    own_pn: &str,
+    own_number: &str,
+    own_lid: &str,
+    own_lid_user: &str,
+) -> bool {
+    let pstr = jid.to_non_ad().to_string();
+    let puser = jid.user.as_str();
+    let pphone = phone_number.map(|j| j.to_non_ad().to_string());
+    (!own_pn.is_empty() && (pstr == own_pn || pphone.as_deref() == Some(own_pn)))
+        || (!own_number.is_empty()
+            && (puser == own_number
+                || pstr.starts_with(own_number)
+                || pphone.as_ref().is_some_and(|pp| pp.starts_with(own_number))))
+        || (!own_lid.is_empty() && (pstr == own_lid || puser == own_lid_user))
+}
+
+/// Determine whether the logged-in user has admin rights in a group:
+/// 1. Direct admin/superadmin participant (matched by PN or LID),
+/// 2. Group creator JID,
+/// 3. Admin of the parent Community (`parent_group_jid`) for community subgroups.
+async fn compute_i_am_admin(
+    client: &Client,
+    chat_id: &str,
+    meta: &whatsapp_rust::features::GroupMetadata,
+) -> bool {
+    let own_pn = client
+        .get_pn()
+        .await
+        .map(|j| j.to_non_ad().to_string())
+        .unwrap_or_default();
+    let own_number = own_pn.split('@').next().unwrap_or("").to_string();
+    let own_lid = client
+        .get_lid()
+        .await
+        .map(|j| j.to_non_ad().to_string())
+        .unwrap_or_default();
+    let own_lid_user = own_lid.split('@').next().unwrap_or("").to_string();
+
+    let mut i_am_admin = meta.participants.iter().any(|p| {
+        p.is_admin()
+            && jid_matches_self(
+                &p.jid,
+                p.phone_number.as_ref(),
+                &own_pn,
+                &own_number,
+                &own_lid,
+                &own_lid_user,
+            )
+    });
+
+    if !i_am_admin
+        && let Some(creator) = meta.creator.as_ref()
+        && jid_matches_self(creator, None, &own_pn, &own_number, &own_lid, &own_lid_user)
+    {
+        i_am_admin = true;
+    }
+
+    if !i_am_admin
+        && let Some(parent_jid) = meta.parent_group_jid.as_ref()
+        && let Ok(parent_meta) = client.groups().get_metadata(parent_jid).await
+    {
+        i_am_admin = parent_meta.participants.iter().any(|p| {
+            p.is_admin()
+                && jid_matches_self(
+                    &p.jid,
+                    p.phone_number.as_ref(),
+                    &own_pn,
+                    &own_number,
+                    &own_lid,
+                    &own_lid_user,
+                )
+        });
+    }
+
+    let admins_summary: Vec<String> = meta
+        .participants
+        .iter()
+        .filter(|p| p.is_admin())
+        .map(|p| {
+            if let Some(pn) = &p.phone_number {
+                format!("{}({})", p.jid, pn)
+            } else {
+                p.jid.to_string()
+            }
+        })
+        .collect();
+    log::info!(
+        "Group admin check: chat={chat_id} subject={:?} own_pn={own_pn} own_lid={own_lid} parent={:?} i_am_admin={i_am_admin} admins={:?}",
+        meta.subject,
+        meta.parent_group_jid.as_ref().map(|j| j.to_string()),
+        admins_summary,
+    );
+    i_am_admin
 }

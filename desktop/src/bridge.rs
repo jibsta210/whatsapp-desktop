@@ -224,6 +224,7 @@ pub enum WaEvent {
     GroupMembers {
         chat_id: String,
         members: Vec<GroupMember>,
+        i_am_admin: bool,
     },
     GroupsInCommon {
         chat_id: String,

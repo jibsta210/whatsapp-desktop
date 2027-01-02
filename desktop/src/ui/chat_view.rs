@@ -4201,15 +4201,6 @@ impl ChatViewPanel {
         // Clear group subtitle — it'll be set when GroupMembers arrives
         self.inner.header_subtitle.set_text("");
         self.inner.header_subtitle.set_visible(false);
-        // Fetch group metadata once per group so we know admin status (for
-        // admin "Delete for everyone") and participant names immediately.
-        if chat_id.ends_with("@g.us")
-            && !self.inner.group_admin_chats.borrow().contains_key(&chat_id)
-        {
-            self.inner.bridge.send_command(WaCommand::GetGroupInfo {
-                chat_id: chat_id.clone(),
-            });
-        }
 
         // ── Restore draft for incoming chat ──
         let draft = self

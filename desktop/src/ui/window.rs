@@ -1558,8 +1558,14 @@ impl MainWindow {
             WaEvent::ChatListForPicker(chats) => {
                 inner.chat_view.show_forward_picker(chats);
             }
-            WaEvent::GroupMembers { chat_id, members } => {
-                inner.chat_view.set_group_members(&chat_id, members, None);
+            WaEvent::GroupMembers {
+                chat_id,
+                members,
+                i_am_admin,
+            } => {
+                inner
+                    .chat_view
+                    .set_group_members(&chat_id, members, Some(i_am_admin));
             }
             WaEvent::QuickRepliesSynced { replies } => {
                 inner.chat_view.set_quick_replies(replies);
